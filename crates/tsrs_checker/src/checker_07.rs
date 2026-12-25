@@ -2273,7 +2273,11 @@ impl Checker {
     pub fn new_symbol(&mut self, flags: SymbolFlags, name: &'static str) -> P<Symbol> {
         self.symbol_count += 1;
         crate::sitecount::hit("symbol", "");
-        let s = Symbol::new(flags | SymbolFlags::Transient, name);
+        let s = if crate::links::VALUE_LINKS_PREFIX {
+            Symbol::new_with_links::<ValueSymbolLinks>(flags | SymbolFlags::Transient, name)
+        } else {
+            Symbol::new(flags | SymbolFlags::Transient, name)
+        };
         if self.seed_mode {
             // Shared graph: a fork must never write an id into a frozen symbol.
             ast::get_symbol_id(s);
@@ -2286,7 +2290,11 @@ impl Checker {
     pub(crate) fn new_shared_data_symbol(&mut self, symbol: P<Symbol>) -> P<Symbol> {
         self.symbol_count += 1;
         crate::sitecount::hit("symbol", "");
-        let result = Symbol::new_shared_data(symbol);
+        let result = if crate::links::VALUE_LINKS_PREFIX {
+            Symbol::new_shared_data_with_links::<ValueSymbolLinks>(symbol)
+        } else {
+            Symbol::new_shared_data(symbol)
+        };
         if self.seed_mode {
             ast::get_symbol_id(result);
         }

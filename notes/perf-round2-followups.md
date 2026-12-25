@@ -586,6 +586,13 @@ or a changed constraint before revisiting the approach.
   Five-pair Mac screening on Compiler/Compiler-Unions: -0.009% to +0.013% single instructions, -0.537% to +0.379%
   default RSS; no qualifying gain. Keep Go boolean spellings, quoting, clamped/base-detecting parsers and JSON
   compatibility rather than treating std substitutions as universally equivalent.
+- An owner-tagged `ValueSymbolLinks` slot in front of every binder symbol, as tsc-rs does
+  (notes/perf-links-in-objects.md, "Follow-ups"). The first checker to claim the slot keeps its record key there.
+  At one checker 9.4M of 10.2M binder lookups hit the slot. Against the in-front-of-transient-symbols change on
+  t3code: instructions +0.25% to +0.41% at one checker and +0.66% to +0.81% by default; default wall +1.1% to +2.2%;
+  RSS +0.5% to +2.4%. An 8-byte pad alone, with the slot never used, costs +0.79% instructions on apps/server, and
+  using the slot wins back only 0.35%. Also `merged_symbols`: about 930 records per checker against 9.5M lookups,
+  96% on binder symbols; a cheaper negative test saves at most about 0.1%.
 
 ## Clippy baseline (complete)
 

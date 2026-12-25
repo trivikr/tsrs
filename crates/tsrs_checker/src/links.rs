@@ -744,9 +744,10 @@ impl<K: IdKey, V: 'static> SplitIdStore<K, IdLinkStore<V>> {
         store.try_get(id)
     }
 
+    /// Gives the key an id if it has none, as `get` and `try_get` do.
     #[inline]
-    pub(crate) fn has(&self, key: P<K>) -> bool {
-        self.try_get(key).is_some()
+    pub(crate) fn assign_id(&self, key: P<K>) {
+        K::raw_id(&self.generator, key);
     }
 }
 
@@ -872,5 +873,93 @@ impl<V: Default + LinkCopy + 'static> NodeValueLinkStore<V> {
             self.ordinary.insert(u64::from(raw), value);
         }
         value
+    }
+}
+
+/// Go `valueSymbolLinks` (`symbolLinkStore[ValueSymbolLinks]`).
+///
+/// A symbol this checker creates (`Checker::new_symbol`, `new_shared_data_symbol`) carries its record in front of
+/// it (`Symbol::new_with_links`): 87% of the records and 72% of the lookups on t3code-server at one checker, nearly
+/// every such symbol getting a record. A lookup is then two bits of the symbol header instead of the id, group and
+/// chunk loads of `SymbolArenaLinkStore`, which keeps the other symbols' records (notes/perf-links-in-objects.md).
+///
+/// Go's answers are kept: `get` and `try_get` give the symbol an id if it has none (ids are observable), and
+/// `try_get` / `has` answer "no links" until a `get` has made the record (`Symbol::set_links_made`). Only this
+/// checker touches the symbols it created (docs/PORTING.md, "Threading"), so the record needs no owner.
+///
+/// With the shared graph compiled in, a fork reads the seed's symbols, so no symbol gets a record in front of it.
+#[derive(Default)]
+pub struct ValueSymbolLinkStore {
+    store: SymbolArenaLinkStore<ValueSymbolLinks>,
+}
+
+/// Whether `Checker::new_symbol` puts the value links in front of a symbol (see `ValueSymbolLinkStore`).
+pub(crate) const VALUE_LINKS_PREFIX: bool = !tsrs_core::sharedgraph::COMPILED_IN;
+
+impl ValueSymbolLinkStore {
+    const MADE: u32 = ast::LINKS_PREFIX | ast::LINKS_MADE;
+
+    /// The record in front of a symbol with `LINKS_PREFIX`.
+    #[inline]
+    fn prefix(symbol: P<Symbol>) -> P<ValueSymbolLinks> {
+        // SAFETY: the symbol has `LINKS_PREFIX` (callers test `links_state`), which only `Checker::new_symbol` and
+        // `new_shared_data_symbol` set, through `new_with_links::<ValueSymbolLinks>` and
+        // `new_shared_data_with_links::<ValueSymbolLinks>`; it stays with that checker, the owner of this store. The
+        // record is an 8-aligned part of the symbol's arena allocation.
+        unsafe { P::from_arena(symbol.links_prefix::<ValueSymbolLinks>()) }
+    }
+
+    #[inline]
+    #[cfg_attr(feature = "site-counts", track_caller)]
+    pub fn get(&mut self, symbol: P<Symbol>) -> P<ValueSymbolLinks> {
+        match symbol.links_state() {
+            Self::MADE => Self::prefix(symbol),
+            0 => self.store.get(symbol),
+            _ => self.make(symbol),
+        }
+    }
+
+    /// The first `get` of a symbol with the record in front of it.
+    #[inline(never)]
+    #[cfg_attr(feature = "site-counts", track_caller)]
+    fn make(&self, symbol: P<Symbol>) -> P<ValueSymbolLinks> {
+        crate::sitecount::hit("links", "ValueSymbolLinks (prefix)");
+        self.store.assign_id(symbol);
+        symbol.set_links_made();
+        Self::prefix(symbol)
+    }
+
+    #[inline]
+    pub(crate) fn try_get(&self, symbol: P<Symbol>) -> Option<P<ValueSymbolLinks>> {
+        match symbol.links_state() {
+            Self::MADE => Some(Self::prefix(symbol)),
+            0 => self.store.try_get(symbol),
+            _ => {
+                self.store.assign_id(symbol);
+                None
+            }
+        }
+    }
+
+    /// `try_get` that returns `None` for a symbol without an id instead of assigning one (a made record implies an
+    /// id: `make` assigns it).
+    #[inline]
+    pub fn try_get_if_id_assigned(&self, symbol: P<Symbol>) -> Option<P<ValueSymbolLinks>> {
+        match symbol.links_state() {
+            Self::MADE => Some(Self::prefix(symbol)),
+            0 => self.store.try_get_if_id_assigned(symbol),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has(&self, symbol: P<Symbol>) -> bool {
+        self.try_get(symbol).is_some()
+    }
+
+    /// Shared graph: see `IdLinkStore::fork`.
+    #[must_use]
+    pub(crate) fn fork(&'static self) -> Self {
+        ValueSymbolLinkStore { store: self.store.fork() }
     }
 }
