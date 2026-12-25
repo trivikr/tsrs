@@ -303,7 +303,8 @@ or a changed constraint before revisiting the approach.
   inside the host's drift, and it adds low-address-space failure modes. The rest of the cost is the 32-bit handle
   itself. Re-measured once the compressed arena had huge pages again (notes/linux-x86-round.md part 2): -2.2%
   instructions, wall -0.4% / -2.2% and cycles -0.4% / -3.2% with one / four checkers; still not worth the failure
-  modes.
+  modes. A low disp32 base (below 2 GiB) with a static non-PIE link is the same idea with no better code and a
+  worse brk hazard (notes/perf-x86-low-handle-base.md).
 - `-C target-cpu=x86-64-v2` / `-v3` for the Linux x64 release (notes/linux-x86-round.md part 2): v3 retires 0.6% fewer
   instructions and takes 1-2% more cycles, v2 changes nothing. Nothing to ship.
 - mimalloc purge delay (never, 10 s) and eager arena commit on Linux (same note): page faults -54..-77% but no
