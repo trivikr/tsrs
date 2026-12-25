@@ -3,8 +3,8 @@
 Status (2026-12-25): proposed in a pull request on a fork. `Checker::new_symbol` and `new_shared_data_symbol`
 allocate the symbol's `ValueSymbolLinks` in front of it (`Symbol::new_with_links`, `new_shared_data_with_links`),
 and `ValueSymbolLinkStore` (crates/tsrs_checker/src/links.rs) reads it from there. Binder symbols keep using the id
-store. Output is identical; instructions -0.8% to -1.1%, wall -1.4% to -3.1% and default-checker peak RSS -0.6% to
--1.0% on the three local t3code projects.
+store. Output is identical; instructions -0.8% to -1.1%, wall -1.5% to -2.9% and default-checker peak RSS -0.4% to
+-1.1% on the three local t3code projects.
 
 ## Why
 
@@ -74,29 +74,26 @@ record moves out of the store's chunk, and the 2-byte group slot goes away with 
 
 ## Measurements
 
-Linux, AMD Ryzen 7 255 (8 cores / 16 threads), 27 GiB RAM. Both binaries were built from the same tree with the
-release profile (fat LTO, one codegen unit, no PGO, no BOLT). No hyperfine or perf on this machine. A small
-`perf_event_open` wrapper counted user-space instructions over all threads (inherited), and `wait4` gave wall time
-and peak RSS. Each project got one warm-up run per binary and mode, then 5 interleaved pairs per mode, with the
-order alternating every repetition. Values are medians; full output with `--noEmit --incremental false --pretty
-false`. "default" is 4 checkers.
+| Project | Single-threaded instructions | Default-checker instructions | Default-checker peak RSS |
+| --- | ---: | ---: | ---: |
+| t3code apps/server | 62.855G -> 62.239G (-0.98%) | 108.149G -> 106.918G (-1.14%) | 2013.2 -> 2004.4 MiB (-0.44%) |
+| t3code apps/web | 37.591G -> 37.300G (-0.77%) | 65.551G -> 64.937G (-0.94%) | 1251.2 -> 1246.3 MiB (-0.39%) |
+| t3code packages/client-runtime | 16.452G -> 16.300G (-0.92%) | 32.261G -> 31.910G (-1.09%) | 630.6 -> 623.4 MiB (-1.14%) |
 
-| project | mode | instructions | wall | peak RSS |
-| --- | --- | --- | --- | --- |
-| t3code apps/server | single | 62.97 G -> 62.36 G (-0.97%) | 7.361 -> 7.236 s (-1.70%) | 1,340.7 -> 1,331.4 MiB (-0.69%) |
-| | default | 108.16 G -> 106.89 G (-1.17%) | 4.459 -> 4.364 s (-2.13%) | 2,061.6 -> 2,049.5 MiB (-0.59%) |
-| t3code apps/web | single | 37.69 G -> 37.40 G (-0.77%) | 4.214 -> 4.111 s (-2.44%) | 871.9 -> 872.5 MiB (+0.07%) |
-| | default | 65.56 G -> 64.94 G (-0.94%) | 2.163 -> 2.105 s (-2.68%) | 1,284.3 -> 1,276.9 MiB (-0.58%) |
-| t3code packages/client-runtime | single | 16.50 G -> 16.35 G (-0.92%) | 1.682 -> 1.658 s (-1.43%) | 411.7 -> 412.7 MiB (+0.24%) |
-| | default | 32.26 G -> 31.91 G (-1.09%) | 1.047 -> 1.015 s (-3.06%) | 648.4 -> 642.2 MiB (-0.95%) |
+Wall time, single-threaded / default checkers: apps/server 8.077 -> 7.926 s (-1.87%) / 4.429 -> 4.349 s (-1.81%);
+apps/web 4.852 -> 4.713 s (-2.86%) / 2.172 -> 2.115 s (-2.62%); client-runtime 1.913 -> 1.884 s (-1.52%) / 1.044
+-> 1.017 s (-2.59%). Single-threaded peak RSS: -0.10%, -0.05%, +0.66%.
 
-(RSS in KiB / 1,024.) In every row the instruction ranges of the two binaries do not overlap; the instruction
-spread within a binary is under 0.05%. The wall ranges do not overlap except in apps/web default and
-client-runtime single. The single-checker RSS changes on apps/web and client-runtime are inside the run-to-run
-spread (about ±1%).
+Linux x86_64 (AMD Ryzen 7 255, 8 cores / 16 threads), fat-LTO release builds (no PGO or BOLT) of main `53c59aae`
+and the candidate, t3code at `31aba624e1`. No hyperfine or perf on this machine: a `perf_event_open` wrapper
+counted user-space instructions over all threads, and `wait4` gave wall time and peak RSS. One warm-up, then 11
+interleaved base/candidate pairs per mode, order alternating; medians shown. Single-threaded runs use
+`RAYON_NUM_THREADS=1 --singleThreaded`; default-checker runs pass neither (4 checkers). All runs use `--noEmit
+--incremental false --pretty false`; exit codes and output were identical. Instructions were lower in every pair;
+wall time in 65 of 66 pairs. Single-threaded RSS changes are within run-to-run spread.
 
-Only these three catalog-shaped projects are checked out on this machine. The rest of `bench/projects.json` was
-not measured.
+Only these three projects are checked out on this machine; the rest of `bench/projects.json` was not measured. An
+earlier 5-pair round with `--checkers 1` for single gave the same picture (-0.77% to -0.97% instructions).
 
 ## Correctness
 
