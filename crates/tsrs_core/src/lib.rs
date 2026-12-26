@@ -54,6 +54,7 @@ pub mod compileroptions;
 pub mod context;
 #[path = "core.rs"]
 pub mod core_go;
+pub mod cores;
 mod languagevariant;
 pub mod linkstore;
 mod nodemodules;
