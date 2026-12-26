@@ -773,12 +773,47 @@ fn get_branch_label_antecedents(
 }
 
 impl Checker {
+    /// tsrs-only: whether `is_matching_reference` and `contains_matching_reference` are both false for `reference` and
+    /// the assignment node `node` because `node` declares a name that is not the reference's root. For a reference
+    /// that is an identifier, `this` or a chain of property accesses on one, both compare only the root against the
+    /// declaration, and they compare names before resolving anything, so skipping them changes nothing but the
+    /// instructions: a walk passes every declaration between the reference and its own
+    /// (notes/perf-flow-declaration-name-check.md).
+    #[inline]
+    fn is_unrelated_declaration(reference: P<Node>, node: P<Node>) -> bool {
+        let name = match node.kind() {
+            Kind::VariableDeclaration => node.as_variable_declaration().name,
+            Kind::BindingElement => match node.as_binding_element().name {
+                Some(name) => name,
+                None => return false,
+            },
+            _ => return false,
+        };
+        if !ast::is_identifier(name) {
+            return false;
+        }
+        let mut root = reference;
+        while root.kind() == Kind::PropertyAccessExpression {
+            root = root.as_property_access_expression().expression;
+        }
+        match root.kind() {
+            Kind::ThisKeyword => true,
+            Kind::Identifier => {
+                let root = root.as_identifier();
+                let name = name.as_identifier();
+                root.text_len() != name.text_len() || root.text() != name.text()
+            }
+            _ => false,
+        }
+    }
+
     // flow.go:220
     fn get_type_at_flow_assignment(&mut self, f: P<FlowState>, flow: P<FlowNode>) -> FlowType {
         let node = flow.node().unwrap();
         // Assignments only narrow the computed type if the declared type is a union type. Thus, we
         // only need to evaluate the assigned type if the declared type is a union type.
-        if self.is_matching_reference(f.ref_node(), node) {
+        let unrelated_declaration = Self::is_unrelated_declaration(f.ref_node(), node);
+        if !unrelated_declaration && self.is_matching_reference(f.ref_node(), node) {
             if !self.is_reachable_flow_node(flow) {
                 return flow_type_of(self.unreachable_never_type);
             }
@@ -816,7 +851,7 @@ impl Checker {
         // may be an assignment to a left hand part of the reference. For example, for a
         // reference 'x.y.z', we may be at an assignment to 'x.y' or 'x'. In that case,
         // return the declared type.
-        if self.contains_matching_reference(f.ref_node(), node) {
+        if !unrelated_declaration && self.contains_matching_reference(f.ref_node(), node) {
             if !self.is_reachable_flow_node(flow) {
                 return flow_type_of(self.unreachable_never_type);
             }
