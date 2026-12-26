@@ -2262,7 +2262,8 @@ const MIN_CHECKED_FILES_PER_DEFAULT_CHECKER: i64 = 32;
 // from 1.69 to 1.42 for 8-30% more peak memory (notes/perf-default-checkers-16.md); on the 8-vCPU bench, 8 instead of
 // 4 cut 14-42% (notes/perf-default-checkers-small-machines.md). Above it, half the cores: from 16 to 32 checkers the
 // app projects gain 6-23% wall (vscode 32%) for 24-34% more memory (notes/mem-round4.md section 3), and leaf freeing
-// stops at 16 (fileregions.rs `MAX_DEFAULT_CHECKERS`).
+// stops at 16 (fileregions.rs `MAX_DEFAULT_CHECKERS`). Those machines run one hardware thread per core; on one with
+// two (SMT), a core counts once (`tsrs_core::cores::available_cores`, notes/perf-fast-physical-cores.md).
 const SMALL_MACHINE_CHECKERS: i64 = 16;
 
 static GO_DEFAULT_CHECKER_COUNT: std::sync::atomic::AtomicBool =
@@ -2276,13 +2277,14 @@ pub fn use_go_default_checker_count() {
     GO_DEFAULT_CHECKER_COUNT.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-// tsrs-only: --fast's checker count when neither --checkers nor --singleThreaded is given. The default is Go's 4. Fast mode uses half the
-// available parallelism but every core up to SMALL_MACHINE_CHECKERS, at least Go's 4 and at most MAX_DEFAULT_CHECKERS,
-// and no more than one checker per MIN_CHECKED_FILES_PER_DEFAULT_CHECKER type-checked files, so small programs keep
-// Go's 4: 4 checkers on 4 cores, 8 on 8, 16 on 16 to 33, 32 on 64 or more. TypeScript's own history-dependent cases can
-// change diagnostics with the count (notes/open-history-dependence.md). The --extendedDiagnostics Types / Symbols /
-// Instantiations counters also depend on the count (each checker counts what it creates), and therefore on the
-// machine unless --checkers is given.
+// tsrs-only: --fast's checker count when neither --checkers nor --singleThreaded is given. The default is Go's 4.
+// Fast mode uses half the available cores (a core with two hardware threads counted once) but every core up to
+// SMALL_MACHINE_CHECKERS, at least Go's 4 and at most MAX_DEFAULT_CHECKERS, and no more than one checker per
+// MIN_CHECKED_FILES_PER_DEFAULT_CHECKER type-checked files, so small programs keep Go's 4: 4 checkers on 4 cores, 8 on
+// 8 (also 8 cores with 16 hardware threads), 16 on 16 to 33, 32 on 64 or more. TypeScript's own history-dependent
+// cases can change diagnostics with the count (notes/open-history-dependence.md). The --extendedDiagnostics Types /
+// Symbols / Instantiations counters also depend on the count (each checker counts what it creates), and therefore on
+// the machine unless --checkers is given.
 fn default_checker_count(program: &Program) -> i64 {
     let by_machine = default_checker_count_by_machine();
     if by_machine <= GO_DEFAULT_CHECKERS {
@@ -2354,7 +2356,7 @@ fn default_checker_count_by_machine() -> i64 {
     {
         return GO_DEFAULT_CHECKERS;
     }
-    default_checkers_for_parallelism(available_parallelism())
+    default_checkers_for_parallelism(tsrs_core::cores::available_cores() as i64)
 }
 
 // The machine rule of `default_checker_count_by_machine` for a core count. Benchmark comparisons at default settings
