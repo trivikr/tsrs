@@ -1508,9 +1508,19 @@ impl Checker {
 
     // checker.go:31420
     pub(crate) fn is_context_sensitive_function_like_declaration(&mut self, node: P<Node>) -> bool {
-        ast::has_context_sensitive_parameters(node)
+        // tsrs-only: the answer depends on the syntax tree alone, and overload resolution asks it of the same
+        // function again for every candidate and pass; a generator's yield expressions cost a walk of its whole body
+        // each time, as in Go (1.85% of the instructions on an Effect-heavy project; notes/perf-tscrs-caches.md).
+        // Node ids are never reused, so an entry cannot outlive its node's file.
+        let id = ast::get_node_id(node);
+        if let Some(&answer) = self.context_sensitive_functions.get(&id) {
+            return answer;
+        }
+        let answer = ast::has_context_sensitive_parameters(node)
             || self.has_context_sensitive_return_expression(node)
-            || self.has_context_sensitive_yield_expression(node)
+            || self.has_context_sensitive_yield_expression(node);
+        self.context_sensitive_functions.insert(id, answer);
+        answer
     }
 
     // checker.go:31424
