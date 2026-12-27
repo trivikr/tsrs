@@ -13,6 +13,16 @@ by 2-4% (5 MiB) on date-fns, the smallest project. The remaining 2-6% instructio
 same as the gap between the plain GNU and plain musl builds, so it comes from musl's libc, not from missing
 optimization.
 
+## Earlier work
+
+oxc-project/tsrs#983 (maschwenk, draft, 2026-11-12) got there first for PGO, and this work was done without knowing about
+it. It trains musl on its own builds, keeps zig as the linker through a wrapper script, leaves out the Go fourslash
+suite, and measured aarch64 only (Graviton4): -7 to -16% instructions, and vscode 12-14% faster than the unprofiled musl
+build. It also found that the glibc profile does not apply (27,438 of about 31,200 functions without data), that zig
+rejects `--emit-relocs`, and that BOLT works on the static binary when the host `cc` links it (-0.5 to -3.0% wall in a
+short run), and left BOLT for a separate change. This note adds BOLT, a build without zig, the Go fourslash training, a new
+`pgo-guard` reference, x86-64 measurements and a run of the release workflow.
+
 ## How the build differs from GNU
 
 - **The GNU profile does not fit musl.** A musl build that uses the GNU job's merged profile warns about 29,502
@@ -44,7 +54,9 @@ optimization.
 - **Smoke tests.** The `--version` and exit-code smoke tests run on musl, and so does the ARMv8.0 QEMU run for
   aarch64 musl. The installed-package smoke test doesn't: on the glibc runners the launcher picks the `-gnu` package.
 - **Size.** The stripped x86-64 musl binary grows from 23.3 MB to 37.4 MB. The shipped 7.1.0 GNU binary, which
-  also has PGO and BOLT, is 35.1 MB. Most of the growth is BOLT's copy of the original text (`.bolt.org.*`).
+  also has PGO and BOLT, is 35.1 MB. Most of the growth is BOLT's relocated copy of the
+  profiled functions (`.text` and `.text.cold`, 7.8 MB) and their second set of unwind tables; the original text stays
+  as `.bolt.org.text` (19.8 MB, against 18.6 MB of text in the plain build).
 
 The `pgo-guard` reference was the plain musl binary. It is now a plain release-profile GNU build of the same commit
 (`build-reference`, which runs alongside `build`). The guard checks both GNU and both musl binaries against it
@@ -128,7 +140,8 @@ A `Release` dry run on a fork, from a branch that only relaxed the `version` job
 job on 2026-12-27. Both musl jobs ran the full pipeline. aarch64 musl, which was never built locally, trained
 (Go fourslash 4243 pass), passed BOLT with byte-identical output, and ran on the emulated ARMv8.0 CPU. Each musl job
 took 17-21 min, in parallel with GNU's 25-28 min. `pgo-guard` against the plain GNU reference: x86_64-gnu 0.780,
-x86_64-musl 0.803, aarch64-gnu 0.857, aarch64-musl 0.848 (limit 1.25). Performance on aarch64 musl was not measured.
+x86_64-musl 0.803, aarch64-gnu 0.857, aarch64-musl 0.848 (limit 1.25). Performance on aarch64 musl with
+BOLT was not measured here; #983 has PGO-only numbers.
 
 ## Reproducing
 
