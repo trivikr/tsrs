@@ -169,6 +169,7 @@ pub fn emit_files_and_report_errors(ctx: &Context, input: &EmitInput) -> Compile
                     ctx,
                     &tsrs_compiler::EmitOptions {
                         write_file: input.write_file,
+                        checkers_unused_after_emit: true,
                         ..Default::default()
                     },
                     input.testing.is_some(), // on_emitted_files receives the full result

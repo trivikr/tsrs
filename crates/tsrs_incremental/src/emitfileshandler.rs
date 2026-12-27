@@ -420,6 +420,8 @@ impl<'a> EmitFilesHandler<'a> {
                 emit_only: options.emit_only,
                 force_emit: options.force_emit,
                 write_file: options.write_file,
+                // The builder keeps using the checkers (signatures, later emits).
+                checkers_unused_after_emit: false,
             };
         }
         EmitOptions {
@@ -427,6 +429,7 @@ impl<'a> EmitFilesHandler<'a> {
             emit_only: options.emit_only,
             force_emit: options.force_emit,
             write_file,
+            checkers_unused_after_emit: false,
         }
     }
 

@@ -43,6 +43,10 @@ pub struct EmitOptions<'a> {
     pub emit_only: EmitOnly,
     pub force_emit: bool,
     pub write_file: Option<WriteFile<'a>>,
+    /// tsrs-only: the caller does nothing more with the program's checkers after this emit (no later declaration
+    /// emit, signature or query), so the emit may skip checks that cannot change its JavaScript output
+    /// (`Checker::emit_only_no_check`). The command line's plain emit sets it; the incremental builder never does.
+    pub checkers_unused_after_emit: bool,
 }
 
 // program.go:1862
@@ -231,6 +235,23 @@ impl Program {
         let force_dts_emit = options.emit_only == EmitOnly::EmitOnlyBuilderSignature
             || options.force_emit && options.emit_only == EmitOnly::EmitOnlyDts;
         let force_js_emit = options.force_emit && options.emit_only == EmitOnly::EmitOnlyJs;
+        // tsrs-only: when the checkers serve only this JavaScript emit, emit may skip checks that cannot change its
+        // output (`Checker::emit_only_no_check`, notes/perf-nocheck-emit-shortcuts.md). Besides the caller's
+        // promise, that needs `--noCheck` (no semantic diagnostics), no declaration output or incremental signatures
+        // (declaration output and its diagnostics can depend on the order the checker did its work), no statistics or
+        // trace (they count types), and the program's own checker pool (the language server and API query theirs).
+        let emit_only_no_check = {
+            let o = self.options();
+            options.checkers_unused_after_emit
+                && o.no_check.is_true()
+                && !o.get_emit_declarations()
+                && !o.is_incremental()
+                && !o.diagnostics_enabled()
+                && o.generate_trace.is_empty()
+                && matches!(options.emit_only, EmitOnly::EmitAll | EmitOnly::EmitOnlyJs)
+                && !force_dts_emit
+                && self.compiler_checker_pool().is_some()
+        };
         let source_files = crate::emitter::get_source_files_to_emit(
             self,
             options.target_source_files.as_deref(),
@@ -288,7 +309,9 @@ impl Program {
                     pending_declaration: None,
                     emit_context,
                 };
+                c.emit_only_no_check = emit_only_no_check;
                 checker_slot.lend(c, || e.transform());
+                c.emit_only_no_check = false;
                 e
             };
             c.forget_scratch_keyed_caches();

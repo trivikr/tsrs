@@ -1196,6 +1196,11 @@ pub struct Checker {
     pub(crate) use_unknown_in_catch_variables: bool,
     pub(crate) exact_optional_property_types: bool,
     pub(crate) can_collect_symbol_alias_accessibility_data: bool,
+    /// Set by the command-line emit when only the JavaScript output can observe this checker; it lets emit skip
+    /// checks whose result cannot change that output (notes/perf-nocheck-emit-shortcuts.md).
+    pub emit_only_no_check: bool,
+    /// The names of all `const enum` members in the program, collected on first use (services.rs).
+    pub(crate) const_enum_member_names: Option<crate::services::ConstEnumMemberNames>,
     pub(crate) was_canceled: bool,
     pub(crate) array_variances: &'static [VarianceFlags],
     pub(crate) globals: P<SymbolTable>,
@@ -1786,6 +1791,8 @@ pub fn new_checker(program: &'static dyn Program) -> Box<Checker> {
         can_collect_symbol_alias_accessibility_data: compiler_options
             .verbatim_module_syntax
             .is_false_or_unknown(),
+        emit_only_no_check: false,
+        const_enum_member_names: None,
         was_canceled: false,
         array_variances: alloc_slice(&[VarianceFlags::Covariant]),
         globals: SymbolTable::with_capacity(count_global_symbols(files)),
@@ -2352,6 +2359,8 @@ impl Checker {
             exact_optional_property_types: base.exact_optional_property_types,
             can_collect_symbol_alias_accessibility_data: base
                 .can_collect_symbol_alias_accessibility_data,
+            emit_only_no_check: base.emit_only_no_check,
+            const_enum_member_names: None,
             was_canceled: base.was_canceled,
             array_variances: base.array_variances,
             globals: base.globals,

@@ -1033,6 +1033,16 @@ impl Checker {
         if parent_symbol == self.unknown_symbol {
             return;
         }
+        // tsrs: every path below ends in `mark_alias_referenced(parent_symbol, ..)` or nothing, and that call does
+        // nothing for these symbols. Emit's marking walk (no `parent_type`) can then skip checking `left`, when only
+        // the JavaScript output observes the checker (notes/perf-nocheck-emit-shortcuts.md).
+        if parent_type.is_none()
+            && self.emit_only_no_check
+            && (!is_non_local_alias(parent_symbol, SymbolFlags::Value /*excludes*/)
+                || self.is_alias_already_marked_referenced(parent_symbol))
+        {
+            return;
+        }
         // In `Foo.Bar.Baz`, 'Foo' is not referenced if 'Bar' is a const enum or a module containing only const enums.
         // `Foo` is also not referenced in `enum FooCopy { Bar = Foo.Bar }`, because the enum member value gets inlined
         // here even if `Foo` is not a const enum.

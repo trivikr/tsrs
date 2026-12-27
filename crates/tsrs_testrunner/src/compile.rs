@@ -529,8 +529,13 @@ pub(crate) fn emit_in_order(
         || options.no_emit_on_error.is_true()
     {
         // Emitting files separately would change what a bundle or an emit
-        // blocked by errors contains.
-        return program.emit(ctx, compiler::EmitOptions::default()).unwrap_or_default();
+        // blocked by errors contains. Like the command line, nothing uses the checkers after this emit.
+        return program
+            .emit(
+                ctx,
+                compiler::EmitOptions { checkers_unused_after_emit: true, ..Default::default() },
+            )
+            .unwrap_or_default();
     }
     let files = program.get_source_files();
     if order == "typesfirst" {

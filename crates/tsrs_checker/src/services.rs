@@ -1073,6 +1073,11 @@ impl Checker {
             .and_then(|links| links.resolved_symbol.get())
             .is_none()
         {
+            // tsrs: skip the check when its result cannot be a const enum member (only when nothing else observes
+            // the checker; see `access_cannot_be_const_enum_member`).
+            if self.emit_only_no_check && self.access_cannot_be_const_enum_member(node) {
+                return None;
+            }
             self.check_expression_cached(node); // ensure cached resolved symbol is set
         }
         let mut symbol = self
@@ -1099,6 +1104,63 @@ impl Checker {
         }
 
         None
+    }
+
+    /// tsrs-only: whether `get_constant_value` must return `None` for `node` whatever `check_expression_cached`
+    /// would resolve, so emit can skip that check (and the flow analysis under it).
+    ///
+    /// `get_constant_value` returns a value only for a symbol with `EnumMember` whose declaration is in a
+    /// `const enum`. That symbol comes from one of two places:
+    /// 1. The checked access's resolved symbol. Checking sets it from `getPropertyOfType(type, name)`, and every
+    ///    table holding an enum member keys it by its own name (the enum's exports, spread copies, a union's
+    ///    single property). So the access's property name must be the name of some const enum member. For an
+    ///    element access, the name comes from the argument's literal type, which is the literal's text for a
+    ///    string literal or template without substitutions.
+    /// 2. When checking resolved nothing, `resolve_entity_name` of an entity name expression. That can follow an
+    ///    alias whose name differs from the member's (`export import B = E.A`), so it is replayed here; it only
+    ///    resolves symbols and does not depend on checking.
+    pub(crate) fn access_cannot_be_const_enum_member(&mut self, node: P<Node>) -> bool {
+        let names = match &self.const_enum_member_names {
+            Some(names) => names,
+            None => {
+                self.const_enum_member_names.insert(collect_const_enum_member_names(self.files))
+            }
+        };
+        if names.names.is_empty() {
+            return true;
+        }
+        match node.kind() {
+            Kind::PropertyAccessExpression => {
+                let name = node.as_property_access_expression().name;
+                if names.names.contains(name.text()) {
+                    return false;
+                }
+                if ast::is_entity_name_expression(node)
+                    && let Some(symbol) = self.resolve_entity_name(
+                        node,
+                        SymbolFlags::Value,
+                        true,  /*ignoreErrors*/
+                        false, /*dontResolveAlias*/
+                        None,  /*location*/
+                    )
+                    && symbol.flags().intersects(SymbolFlags::EnumMember)
+                {
+                    return false;
+                }
+                true
+            }
+            Kind::ElementAccessExpression => {
+                let argument = node.as_element_access_expression().argument_expression;
+                match argument.kind() {
+                    Kind::StringLiteral | Kind::NoSubstitutionTemplateLiteral => {
+                        !names.names.contains(argument.text())
+                    }
+                    Kind::NumericLiteral | Kind::BigIntLiteral => !names.has_numeric_like_name,
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
     }
 
     // services.go:899
@@ -1446,4 +1508,46 @@ impl Checker {
         }
         is_tuple_type(t)
     }
+}
+
+/// The names of the members of every `const enum` declaration in the program (tsrs-only; see
+/// `Checker::access_cannot_be_const_enum_member`).
+#[derive(Default)]
+pub struct ConstEnumMemberNames {
+    names: FxHashSet<&'static str>,
+    /// Some name starts with a digit or is `Infinity` or `NaN`: the text of a numeric literal's number type, which a
+    /// numeric element access looks up.
+    has_numeric_like_name: bool,
+}
+
+fn collect_const_enum_member_names(files: &[P<SourceFile>]) -> ConstEnumMemberNames {
+    fn visit(node: P<Node>, out: &mut ConstEnumMemberNames) {
+        if node.kind() == Kind::EnumDeclaration && ast::is_enum_const(node) {
+            for &member in node.members() {
+                // A member's symbol is keyed by its name (`getPropertyOfType` looks it up by that key); a member the
+                // binder left without a symbol cannot be resolved by name.
+                if let Some(symbol) = member.symbol() {
+                    let name = symbol.name();
+                    out.has_numeric_like_name |= name.starts_with(|c: char| c.is_ascii_digit())
+                        || name == "Infinity"
+                        || name == "NaN";
+                    out.names.insert(name);
+                }
+            }
+        }
+        node.for_each_child(&mut |child| {
+            visit(child, out);
+            false
+        });
+    }
+    let mut out = ConstEnumMemberNames::default();
+    for &file in files {
+        // Every enum declaration spells the `enum` keyword, literally or (as an error the parser accepts) with a
+        // Unicode escape; files with neither are skipped without a walk.
+        let text = file.text();
+        if text.contains("enum") || text.contains("\\u") {
+            visit(file.as_node(), &mut out);
+        }
+    }
+    out
 }
