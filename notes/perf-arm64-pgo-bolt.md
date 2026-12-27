@@ -12,7 +12,7 @@ does training on the long lists that trigger it. `P` has a hand-written `Clone`,
 element by element instead of using `memcpy`. A plain build vectorizes that loop. The PGO pipeline keeps a bounds
 check in it, which stops the vectorizer, and it runs one 4-byte element per iteration. Copying with
 `extend(iter().copied())` gives the same code with and without PGO. `.github/scripts/pgo-guard.sh` checks the
-release binaries against the musl build (no profile) before publishing.
+release binaries against a build without a profile before publishing.
 
 ## Host and binaries
 
@@ -123,9 +123,12 @@ printed the same output as plain.
 `.github/scripts/pgo-guard.sh <release tsrs> <reference tsrs> <work dir>` generates 40 intersections of
 4,000-member string-literal unions and checks them single-threaded with both binaries, alternating, 5 rounds. Both
 must print the same output. It fails when the median CPU time ratio is above 1.25. The `pgo-guard` job in
-`release.yml` runs it for both GNU targets against the musl binary of the same commit (`build-musl`: the release
-profile, mimalloc, no PGO or BOLT), and `publish` waits for it. Both binaries already exist, so the job builds
-nothing: checkout, Node, two artifact downloads and about ten seconds of checking per target.
+`release.yml` runs it for the GNU and musl targets, and `publish` waits for it. Until 2026-12-26 the reference was
+the musl binary of the same commit (`build-musl`: the release profile, mimalloc, no PGO or BOLT). Since musl gets
+PGO and BOLT too (notes/perf-musl-pgo-bolt.md), the reference is a plain GNU release build of the same commit
+(`build-reference`, which runs alongside `build`), and each musl binary is checked against the GNU reference of its
+architecture. The guard job itself builds nothing: checkout, Node, two artifact downloads and about ten seconds of
+checking per target.
 
 On this host, against the npm musl binary of 7.1.0-beta.tsrs6 (`@tsrs/linux-arm64-musl`):
 
@@ -137,7 +140,7 @@ On this host, against the npm musl binary of 7.1.0-beta.tsrs6 (`@tsrs/linux-arm6
 | fix, pgo+bolt | shipped musl (old code) | 0.76x | passes |
 
 The plain-gnu row shows that musl (its libc, its `memcpy`, a static binary) doesn't move this workload, so it
-stands in for a build without a profile. Each check takes 0.2-1.6 s, so the whole guard runs in about 10 s.
+stood in for a build without a profile, and a plain GNU build can serve as the reference for the musl binaries now. Each check takes 0.2-1.6 s, so the whole guard runs in about 10 s.
 
 The guard covers this loop and anything else on the union intersection path. Other paths that the training leaves
 untouched and that do work on long lists can still regress. A held-out project in the guard (such as `lobehub` from

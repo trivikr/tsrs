@@ -10,11 +10,18 @@
 # gates, and the BOLT-optimized tsrs must print byte-identical output to the input tsrs on both bench projects
 # (one and four checkers). Only then is <dist dir>/tsrs replaced; the input is kept as tsrs.prebolt.
 #
+# Static binaries (the musl builds) have no exit hook for BOLT's runtime, so llvm-bolt instruments them only with a
+# forked watcher process that writes the profile (-instrumentation-sleep-time). With -instrumentation-no-counters-clear
+# the watcher writes the whole profile once, within a second of the instrumented process exiting; the script waits
+# for the watchers before it reads the profiles.
+#
 # Needs llvm-bolt and merge-fdata (LLVM release matching rustc's LLVM) on PATH, Cargo, Go, Node.js 24+, ts-ref/tsc, and
 # the bench projects pgo-train.sh set up in <bench work dir>.
 #
 # BOLT_TSRS_ONLY=1: only tsrs, whose BOLT training and byte comparison are the same as
 # above; <dist dir> then needs no tsrs-test or fourslash_server, and the suite gates (release.yml's job) are not run.
+# The musl release builds use it: in a static tsrs-test the profile writer above keeps each worker's output pipe open,
+# and the conformance run hangs.
 set -euo pipefail
 
 dist=$(cd "$1" && pwd)
@@ -36,8 +43,13 @@ bins=(tsrs tsrs-test fourslash_server)
 
 for b in "${bins[@]}"; do
   rm -rf "${work:?}/$b.fdata.d"; mkdir -p "$work/$b.fdata.d"
+  # No program interpreter: a static executable. The sleep time is longer than any training run, so the watcher's
+  # final write is its only one.
+  inst_flags=()
+  readelf -lW "$dist/$b" | grep -q 'Requesting program interpreter' \
+    || inst_flags=(-instrumentation-sleep-time=86400 -instrumentation-no-counters-clear)
   llvm-bolt "$dist/$b" -instrument -o "$work/$b.inst" --instrumentation-file="$work/$b.fdata.d/prof" \
-    --instrumentation-file-append-pid "${arch_flags[@]}" | tail -1
+    --instrumentation-file-append-pid "${inst_flags[@]}" "${arch_flags[@]}" | tail -1
 done
 
 check_exit() { # $1 = exit status, $2 = what ran; 0/1/2 are tsc exit codes, anything else is a crash
@@ -59,6 +71,13 @@ if [ ${#bins[@]} -gt 1 ]; then
   TSRS_FOURSLASH_SERVER="$work/fourslash_server.inst" TSRS_GO_FOURSLASH_WORK="$work/go-fourslash" \
     .github/scripts/go-fourslash-gate.sh
 fi
+
+# The watchers of static binaries are forks of the instrumented process, with its command line.
+for _ in $(seq 1 120); do
+  pgrep -f "^$work/[^ ]*\.inst( |$)" > /dev/null || break
+  sleep 0.5
+done
+if pgrep -fa "^$work/[^ ]*\.inst( |$)"; then echo "::error::BOLT profile writers still running after 60 s"; exit 1; fi
 
 for b in "${bins[@]}"; do
   [ -n "$(find "$work/$b.fdata.d" -name 'prof*' -size +0)" ] || { echo "::error::no BOLT profile from $b"; exit 1; }
