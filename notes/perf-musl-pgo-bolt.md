@@ -122,13 +122,13 @@ User time falls by 14-23%. BOLT accounts for 2-7% of the wall time on top of PGO
 is roughly constant across projects. gnu pgo+bolt shows the same 167 MiB there, so it comes from the larger PGO + BOLT
 binary, not from musl.
 
-## Not verified
+## CI verification
 
-- **aarch64 musl.** Everything above is x86-64. aarch64 musl uses the same scripts, and rustup's
-  `aarch64-unknown-linux-musl` std ships `profiler_builtins`. Its non-PIE static link, BOLT's watcher mode on
-  aarch64 and the `--drop-cortex-a53-843419-veneers` flag `bolt.sh` passes on aarch64 have only run in CI.
-- **The workflow itself.** The builds ran with the workflow's commands, in a container like its runners, but not
-  on GitHub Actions. Until a `Release` run with `dry_run` passes, the jobs themselves are untested.
+A `Release` dry run on a fork, from a branch that only relaxed the `version` job's repository check, passed every
+job on 2026-12-27. Both musl jobs ran the full pipeline. aarch64 musl, which was never built locally, trained
+(Go fourslash 4243 pass), passed BOLT with byte-identical output, and ran on the emulated ARMv8.0 CPU. Each musl job
+took 17-21 min, in parallel with GNU's 25-28 min. `pgo-guard` against the plain GNU reference: x86_64-gnu 0.780,
+x86_64-musl 0.803, aarch64-gnu 0.857, aarch64-musl 0.848 (limit 1.25). Performance on aarch64 musl was not measured.
 
 ## Reproducing
 
