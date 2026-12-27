@@ -126,8 +126,8 @@ Base is 9850161 (worktree `perf-emit-base`); head is this branch.
 - **The 38k-file codebase is now write-bound.** The write row sums to 14 s inside the 4 permits, against 3.7 s of
   emit. The checker threads finish their transforms in 2.2-3.5 CPU-s.
   - Further transform CPU cuts will not show in wall time on this machine.
-  - On Linux, where file creation runs in parallel, they would. The writer cap may also want to be higher there;
-    it was not measured.
+  - On Linux, where file creation runs in parallel, they would. The writer cap is 8 there since 2026-12-27
+    ("Linux writer cap" below).
 - **Checker-thread imbalance.** In emit, the threads ran 2.2 / 2.8 / 3.4 / 4.1 CPU-s. A file has to be transformed
   by the checker that checked it: printed inferred types depend on which checker saw a file first.
 - **Next CPU candidates on the critical checker thread**, each about 3% or less of emit:
@@ -147,6 +147,73 @@ Base is 9850161 (worktree `perf-emit-base`); head is this branch.
 - **tsgo-ref nondeterminism.** On mui-docs, tsgo-ref left out the outputs of 1-6 source files (3-18 output files)
   in 5 of 7 runs, once with `--singleThreaded`. tsrs always wrote all 39,595, and matches tsgo's complete runs byte
   for byte.
+
+## Linux writer cap (2026-12-27)
+
+`EMIT_WRITERS` is 8 on Linux and still 4 on macOS and Windows, which were not measured in this round. Machine: Ryzen 7
+255 (8 cores, 16 threads), Linux 7.3, output on XFS under `/home`. Release builds, JS and source maps, with declarations
+except where noted, one warmup per case, runs interleaved, `sync` and an idle check before each run. "Fresh" writes to a
+missing directory; "over" overwrites the output of the run before.
+
+Sweep, median emit phase in seconds (one binary, the cap from a temporary environment variable):
+
+| project, output | runs | 4 | 6 | 8 | 12 | 16 | 32 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| date-fns, fresh | 5 | 0.053 | 0.050 | 0.049 | 0.049 | 0.048 | 0.048 |
+| date-fns, over | 5 | 0.110 | 0.088 | 0.080 | 0.076 | 0.074 | 0.075 |
+| typeorm `--fast`, fresh | 5 | 0.125 | 0.108 | 0.103 | 0.103 | 0.104 | 0.103 |
+| typeorm `--fast`, over | 5 | 0.261 | 0.217 | 0.201 | 0.188 | 0.185 | 0.184 |
+| mui-docs JS `--fast`, fresh | 4 | 0.429 | 0.428 | 0.430 | 0.428 | 0.407 | 0.420 |
+| mui-docs JS `--fast`, over | 4 | 0.835 | 0.683 | 0.631 | 0.597 | 0.583 | 0.587 |
+| vscode, fresh | 4 | 1.208 | 1.217 | 1.236 | 1.201 | 1.212 | 1.217 |
+| vscode, over | 4 | 1.490 | 1.493 | 1.481 | 1.484 | 1.468 | 1.470 |
+| vscode `--fast`, over | 4 | 1.536 | 1.491 | 1.477 | 1.462 | 1.429 | 1.468 |
+
+webpack, xstate-main, Compiler and Compiler-Unions do not depend on the cap.
+
+- **Why 8 and not 12.** 12 is a few percent faster in emit when overwriting many small files, but costs more system
+  time on mui-docs: with declarations, fresh, it took 2.52 / 3.84 / 4.66 s of system time
+  at 4 / 8 / 12. Its emit phase did not improve there: 1.400 / 1.417 / 1.417 s. In `--fast` that case is noisy (0.86 to
+  1.23 s at every cap); means of 16 runs were 1.06 / 1.01 / 1.04 s, within the noise.
+- **Fewer CPUs.** On typeorm and date-fns with `taskset` to 2 or 4 cores (one thread each), 4, 8, 12 and 32
+  are equal within noise; with 4 cores and their 8 threads, 8 is as fast as 32. So the cap does not depend on the core count.
+- **tmpfs.** On `/tmp` (a RAM disk) the cap makes no difference on typeorm and date-fns, fresh or over.
+
+Before (4) and after (8), separate release builds, default checkers, medians:
+
+| project, output | runs | wall (s) | emit (s) | pairs with faster emit | sys (s) | instructions (G) | peak RSS (MiB) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| typeorm, fresh | 7 | 0.358 → 0.357 (-0.3%) | 0.130 → 0.127 (-2.3%) | 7/7 | 0.61 → 0.62 (1.6%) | 11.91 → 11.94 (0.2%) | 271 → 247 (-9.0%) |
+| typeorm, over | 7 | 0.478 → 0.428 (-10.5%) | 0.250 → 0.195 (-22.0%) | 7/7 | 1.02 → 1.07 (4.9%) | 11.93 → 11.93 (0.0%) | 299 → 288 (-3.7%) |
+| typeorm --fast, fresh | 7 | 0.273 → 0.251 (-8.1%) | 0.127 → 0.106 (-16.5%) | 7/7 | 0.61 → 0.66 (8.2%) | 12.30 → 12.31 (0.0%) | 333 → 332 (-0.3%) |
+| typeorm --fast, over | 7 | 0.409 → 0.376 (-8.1%) | 0.264 → 0.232 (-12.1%) | 7/7 | 1.07 → 1.11 (3.7%) | 12.28 → 12.29 (0.1%) | 335 → 337 (0.4%) |
+| date-fns, fresh | 7 | 0.110 → 0.105 (-4.5%) | 0.054 → 0.049 (-9.3%) | 7/7 | 0.32 → 0.34 (6.3%) | 3.28 → 3.33 (1.5%) | 165 → 162 (-1.8%) |
+| date-fns, over | 7 | 0.167 → 0.137 (-18.0%) | 0.111 → 0.081 (-27.0%) | 7/7 | 0.52 → 0.56 (7.7%) | 3.28 → 3.27 (-0.2%) | 174 → 171 (-2.1%) |
+| date-fns --fast, fresh | 7 | 0.113 → 0.101 (-10.6%) | 0.057 → 0.045 (-21.1%) | 7/7 | 0.34 → 0.38 (11.8%) | 3.49 → 3.49 (0.0%) | 184 → 185 (0.4%) |
+| date-fns --fast, over | 7 | 0.174 → 0.143 (-17.8%) | 0.118 → 0.087 (-26.3%) | 7/7 | 0.55 → 0.59 (7.3%) | 3.49 → 3.49 (0.0%) | 192 → 190 (-1.2%) |
+| xstate-main, fresh | 7 | 0.256 → 0.255 (-0.4%) | 0.023 → 0.023 (0.0%) | 1/7 | 0.16 → 0.15 (-6.3%) | 7.09 → 7.09 (0.0%) | 245 → 246 (0.2%) |
+| xstate-main, over | 7 | 0.259 → 0.257 (-0.8%) | 0.027 → 0.027 (0.0%) | 2/7 | 0.19 → 0.19 (0.0%) | 7.07 → 7.08 (0.1%) | 248 → 246 (-0.8%) |
+| webpack (JS), fresh | 7 | 0.439 → 0.431 (-1.8%) | 0.080 → 0.080 (0.0%) | 3/7 | 0.22 → 0.24 (9.1%) | 15.33 → 15.34 (0.0%) | 388 → 389 (0.4%) |
+| webpack (JS), over | 7 | 0.453 → 0.447 (-1.3%) | 0.095 → 0.095 (0.0%) | 3/7 | 0.31 → 0.31 (0.0%) | 15.31 → 15.30 (0.0%) | 395 → 393 (-0.4%) |
+| Compiler, fresh | 7 | 0.145 → 0.146 (0.7%) | 0.075 → 0.076 (1.3%) | 0/7 | 0.06 → 0.06 (0.0%) | 3.59 → 3.59 (0.0%) | 121 → 120 (-0.7%) |
+| Compiler, over | 7 | 0.148 → 0.149 (0.7%) | 0.079 → 0.079 (0.0%) | 2/7 | 0.06 → 0.07 (16.7%) | 3.60 → 3.59 (0.0%) | 120 → 121 (0.9%) |
+| Compiler-Unions, fresh | 7 | 0.173 → 0.174 (0.6%) | 0.070 → 0.070 (0.0%) | 1/7 | 0.05 → 0.06 (20.0%) | 4.95 → 4.95 (0.0%) | 122 → 121 (-0.4%) |
+| Compiler-Unions, over | 7 | 0.176 → 0.176 (0.0%) | 0.074 → 0.074 (0.0%) | 6/7 | 0.07 → 0.06 (-14.3%) | 4.95 → 4.95 (0.0%) | 122 → 120 (-1.2%) |
+| mui-docs, fresh | 8 | 2.614 → 2.648 (1.3%) | 1.397 → 1.427 (2.1%) | 0/8 | 2.60 → 4.13 (58.3%) | 87.16 → 87.23 (0.1%) | 1081 → 1079 (-0.2%) |
+| mui-docs, over | 8 | 3.141 → 3.002 (-4.4%) | 1.926 → 1.775 (-7.9%) | 8/8 | 3.76 → 3.87 (2.8%) | 87.15 → 87.16 (0.0%) | 1084 → 1083 (0.0%) |
+| mui-docs --fast, fresh | 8 | 2.082 → 2.005 (-3.7%) | 1.093 → 1.019 (-6.7%) | 6/8 | 3.04 → 3.83 (25.9%) | 111.05 → 111.27 (0.2%) | 1539 → 1539 (0.0%) |
+| mui-docs --fast, over | 8 | 2.589 → 2.402 (-7.2%) | 1.607 → 1.398 (-13.0%) | 7/8 | 4.18 → 4.35 (4.1%) | 111.31 → 111.12 (-0.2%) | 1541 → 1539 (-0.1%) |
+| vscode, fresh | 4 | 4.090 → 4.048 (-1.0%) | 1.227 → 1.227 (0.0%) | 2/4 | 2.00 → 2.05 (2.5%) | 153.28 → 153.27 (0.0%) | 2150 → 2149 (-0.1%) |
+| vscode, over | 4 | 4.365 → 4.301 (-1.5%) | 1.515 → 1.489 (-1.7%) | 4/4 | 3.84 → 3.83 (-0.3%) | 152.58 → 152.64 (0.0%) | 2203 → 2179 (-1.1%) |
+| vscode --fast, fresh | 4 | 2.374 → 2.356 (-0.8%) | 0.968 → 0.966 (-0.2%) | 1/4 | 2.29 → 2.29 (0.4%) | 156.93 → 156.99 (0.0%) | 2540 → 2550 (0.4%) |
+| vscode --fast, over | 4 | 2.959 → 2.866 (-3.1%) | 1.555 → 1.483 (-4.6%) | 4/4 | 4.11 → 3.99 (-2.8%) | 156.80 → 156.98 (0.1%) | 2545 → 2547 (0.1%) |
+
+- **Regression:** mui-docs in the default mode into a fresh directory: emit +2.1% (0.03 s, slower in 8 of 8 pairs) and
+  system time +58%.
+- An earlier lead of -7% on vscode's emit phase (3 runs) did not repeat: vscode's emit is bound by the transforms.
+- Single-threaded instructions are unchanged (at most 0.3% apart on every project).
+- Output and diagnostics are byte-identical between the builds on all eight projects, default and `--fast`, with and
+  without declarations (webpack without only).
 
 ## How to reproduce
 

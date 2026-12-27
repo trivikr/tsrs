@@ -83,10 +83,15 @@ const EMIT_PHASE_NAMES: [&str; 5] = [
 ];
 
 // At most this many files are written at a time during emit (Go limits OS writes to 32 at a time, osvfs
-// `writeSema`). Printing runs on the whole worker pool, but file creation is largely serialized by the file system
-// (APFS: ~15k files/s on the development machine whether 1 or 16 threads create them), and more concurrent writers
-// only add kernel lock contention that slows the transforming checker threads (notes/perf-emit.md).
-const EMIT_WRITERS: usize = 4;
+// `writeSema`). Printing runs on the whole worker pool, so without a limit every worker can be in the file system.
+// - macOS: APFS largely serializes file creation (~15k files/s on the development machine whether 1 or 16 threads
+//   create them), and more concurrent writers only add kernel lock contention that slows the transforming checker
+//   threads. Windows was not measured and keeps the same value.
+// - Linux: measured on XFS with 16 hardware threads. Overwriting many small files gains the most from 4 -> 8. At 12
+//   and above emit gains a few percent more there, but mui-docs into a new directory takes up to twice the system
+//   time for no gain. With fewer CPUs 8 is no slower than 4, so it does not depend on their number
+//   (notes/perf-emit.md, "Linux writer cap").
+const EMIT_WRITERS: usize = if cfg!(target_os = "linux") { 8 } else { 4 };
 
 /// First chunk of a file's emit region (it grows by a quarter of its size at a time). Most files need less: the
 /// median file on the 38k-file codebase allocates about 20 KB during emit.

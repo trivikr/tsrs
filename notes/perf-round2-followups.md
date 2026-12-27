@@ -54,8 +54,9 @@ is type-checked, CI runs on pull requests, and the workspace is at 0.11.0. The i
   arena advised again (Xeon 8259CL, 5 rounds): wall +0.6% / +1.4% / -0.9% (1 / 4 / 8 checkers), cycles +1-2.6%,
   instructions still +6.5%, peak -15%; an Ice Lake host agreed within its noise. Shipping `plain-ptrs` on Linux would
   buy about 1% for 15% more memory.
-- **Linux emit.** The 38k-file codebase is bound by file creation on macOS (4 writer permits). On Linux file creation
-  runs in parallel, so the writer cap and the remaining transform CPU may both matter (notes/perf-emit.md).
+- **Linux emit: writer cap measured, now 8** (2026-12-27, notes/perf-emit.md "Linux writer cap"). Overwriting existing
+  output on XFS: emit phase -22% on typeorm, -27% on date-fns, -8% on mui-docs; vscode is bound by the transforms and
+  gains little, so the remaining transform CPU is what matters there. macOS and Windows keep 4.
 - **CI on main: fine.** CI moved to Depot (`.depot/workflows/ci.yml`: `check-and-test`, `lint-ratchet`); results are
   check runs on the commit (`gh api repos/<repo>/commits/<sha>/check-runs`), not `gh run list`. It runs on pushes to
   main and on pull requests into main, drafts included (ci.yml's `on:`), so a lint finding shows on the PR.
