@@ -6,7 +6,7 @@
 //! Non-function declarations of the modulespecifiers package (types.go, plus those of preferences.go, specifiers.go
 //! and util.go).
 
-use std::sync::{LazyLock, RwLock};
+use std::sync::{LazyLock, Mutex, RwLock};
 
 use rustc_hash::FxHashMap;
 use tsrs_ast::{Node, SourceFile, Symbol};
@@ -86,33 +86,61 @@ pub trait ModuleSpecifierGenerationHost: OutputPathsHost {
         module_specifier: P<Node>,
     ) -> ResolutionMode;
 
-    // tsrs-only: the host's memo for `try_get_module_name_from_exports` under `options`, if it keeps one (see
-    // `ExportsModuleNameCache`).
-    fn exports_module_name_cache(
-        &self,
-        _options: &tsrs_core::CompilerOptions,
-    ) -> Option<&ExportsModuleNameCache> {
+    // tsrs-only: the host's memo for the names it derives under `options`, if it keeps one (see `ModuleNameCache`).
+    fn module_name_cache(&self, _options: &tsrs_core::CompilerOptions) -> Option<&ModuleNameCache> {
         None
     }
 }
 
-/// tsrs-only: memo for `try_get_module_name_from_exports`, a pure function of its arguments and of the
-/// program (its compiler options, package.json contents and output paths).
+/// tsrs-only: memos for the module names derived from a package's `exports` and from the options' `paths`.
 ///
-/// Declaration emit asks for the same (module file, package) pair from every file that prints a type from
-/// that module, and each answer walks the package's `exports` map. A host returns one only if it lives as
-/// long as the program it describes, and only for that program's own options object.
+/// `try_get_module_name_from_exports` and `try_get_module_name_from_paths` are pure functions of their arguments and
+/// of the program: its compiler options, current directory, package.json contents, output paths and view of which
+/// files exist. Declaration emit asks for the same module from every file that prints a type from it, and each answer
+/// walks the `exports` map or tests every `paths` pattern. A host returns a cache only if it lives as long as the
+/// program it describes, and only for that program's own options object.
 #[derive(Default)]
-pub struct ExportsModuleNameCache(std::sync::Mutex<FxHashMap<String, String>>);
+pub struct ModuleNameCache {
+    exports: Mutex<FxHashMap<String, String>>,
+    // By allowed endings, then target file: the importing file affects the name only through the endings it allows.
+    paths: Mutex<FxHashMap<Vec<ModuleSpecifierEnding>, FxHashMap<String, String>>>,
+}
 
-impl ExportsModuleNameCache {
-    pub(crate) fn get_or_compute(&self, key: String, compute: impl FnOnce() -> String) -> String {
-        if let Some(result) = self.0.lock().unwrap().get(&key) {
+impl ModuleNameCache {
+    pub(crate) fn get_or_compute_from_exports(
+        &self,
+        key: String,
+        compute: impl FnOnce() -> String,
+    ) -> String {
+        if let Some(result) = self.exports.lock().unwrap().get(&key) {
             return result.clone();
         }
         let result = compute();
-        self.0.lock().unwrap().insert(key, result.clone());
+        self.exports.lock().unwrap().insert(key, result.clone());
         result
+    }
+
+    /// The name stored for `module_file_name`; empty if no `paths` pattern matches the file.
+    pub(crate) fn get_from_paths(
+        &self,
+        allowed_endings: &[ModuleSpecifierEnding],
+        module_file_name: &str,
+    ) -> Option<String> {
+        self.paths.lock().unwrap().get(allowed_endings)?.get(module_file_name).cloned()
+    }
+
+    pub(crate) fn store_from_paths(
+        &self,
+        allowed_endings: Vec<ModuleSpecifierEnding>,
+        module_file_name: &str,
+        name: String,
+    ) {
+        self.paths
+            .lock()
+            .unwrap()
+            .entry(allowed_endings)
+            .or_default()
+            .insert(module_file_name.to_string(), name);
     }
 }
 

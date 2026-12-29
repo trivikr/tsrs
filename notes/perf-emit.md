@@ -76,7 +76,7 @@ for any compiler.
    - The 38k-file codebase went from 730.3 G to 706.9 G instructions.
 4. **Memoized `try_get_module_name_from_exports`.** The result depends only on the target file, the package
    directory and name, the conditions and the program. The program keeps a mutex-guarded memo, used only when the
-   caller passes the program's own options object (the `ModuleSpecifierGenerationHost::exports_module_name_cache`
+   caller passes the program's own options object (the `ModuleSpecifierGenerationHost::module_name_cache`
    hook; other hosts return `None`).
    - Without it, every file that printed a zod or vitest type walked the package's exports map again.
    - The 38k-file codebase went from 706.9 G to 665.6 G instructions. The declaration-transform sum went from
@@ -131,7 +131,8 @@ Base is 9850161 (worktree `perf-emit-base`); head is this branch.
 - **Checker-thread imbalance.** In emit, the threads ran 2.2 / 2.8 / 3.4 / 4.1 CPU-s. A file has to be transformed
   by the checker that checked it: printed inferred types depend on which checker saw a file first.
 - **Next CPU candidates on the critical checker thread**, each about 3% or less of emit:
-  - `get_local_module_specifier`: relative-path computation and `paths` matching.
+  - `get_local_module_specifier`: relative-path computation. Its `paths` matching is done (2026-12-28), see
+    "`paths` memo" below.
   - `get_nearest_ancestor_directory_with_package_json`: a memo would save about 0.1 s.
   - `get_accessible_symbol_chain_from_symbol_table`.
 - **webpack with `--declaration`** (JS input, `checkJs`):
@@ -169,3 +170,27 @@ Base is 9850161 (worktree `perf-emit-base`); head is this branch.
   - Errors were the same 9 in every run once all `dist/` outputs existed.
 - **Profiles:** `samply record -r 3000 --unstable-presymbolicate -s`, read with the JSON reader from
   `wt/dev-loop/scratch/sprof.py`.
+
+## `paths` memo (2026-12-28)
+
+`get_local_module_specifier` tested every `paths` pattern again for each file that names a module. The program's
+`ModuleNameCache` (item 4 above) now also remembers `try_get_module_name_from_paths`, by allowed endings and target
+file. A hit skips the path relative to the base directory too: a name is stored only when that path is not empty.
+
+- **Why it is exact.** The other inputs belong to the program or its options object: `paths`, base directory, case
+  sensitivity and `file_exists`. Hosts already cache `file_exists` for the build or snapshot. A program made by
+  `reuse_program` starts with an empty memo; other options objects, the auto-import alias resolver and
+  `typesVersions` paths do not use it.
+- **mui-docs** (33 patterns, 39,595 output files): 53,887 hits, 163 misses. Declarations and source maps, Ryzen 7 255,
+  medians of 5 interleaved runs:
+
+  | | instructions | wall | emit | peak RSS |
+  | --- | --- | --- | --- | --- |
+  | `--singleThreaded` | 70.80 -> 40.73 G (-42.5%) | 7.45 -> 5.64 s | 4.69 -> 2.83 s | 718 -> 718 MiB |
+  | default checkers | 86.98 -> 57.02 G (-34.4%) | 2.69 -> 2.38 s | 1.42 -> 1.09 s | 1,080 -> 1,083 MiB |
+  | `--fast` | 111.06 -> 81.39 G (-26.7%) | 2.22 -> 2.04 s | 1.13 -> 0.93 s | 1,535 -> 1,547 MiB |
+
+- date-fns: -0.8% to -1.0% instructions. vscode, webpack (no declarations), typeorm and xstate-main: within 0.3%.
+- **Lock.** At 8 and 16 checkers the contended mutex path is 0.01% of cycles, as before the change.
+- **Not done: normalizing the patterns once per program.** Only the 163 misses would gain, at most about 0.2% of the
+  instructions that are left.

@@ -636,18 +636,27 @@ fn get_local_module_specifier(
         return relative_path;
     }
 
-    let root = compiler_options.get_paths_base_path(host.get_current_directory());
-    let base_directory = tspath::get_normalized_absolute_path(&root, host.get_current_directory());
-    let relative_to_base_url = get_relative_path_if_in_same_volume(
-        module_file_name,
-        &base_directory,
-        host.use_case_sensitive_file_names(),
-    );
-    if relative_to_base_url.is_empty() {
-        if paths_only {
-            return String::new();
+    // tsrs-only: a memoized name was stored below, so its file has a path relative to the base directory.
+    let name_cache = paths.and_then(|_| host.module_name_cache(compiler_options));
+    let memoized_from_paths =
+        name_cache.and_then(|cache| cache.get_from_paths(&allowed_endings, module_file_name));
+
+    let mut base_directory = String::new();
+    let mut relative_to_base_url = String::new();
+    if memoized_from_paths.is_none() {
+        let root = compiler_options.get_paths_base_path(host.get_current_directory());
+        base_directory = tspath::get_normalized_absolute_path(&root, host.get_current_directory());
+        relative_to_base_url = get_relative_path_if_in_same_volume(
+            module_file_name,
+            &base_directory,
+            host.use_case_sensitive_file_names(),
+        );
+        if relative_to_base_url.is_empty() {
+            if paths_only {
+                return String::new();
+            }
+            return relative_path;
         }
-        return relative_path;
     }
 
     let mut from_package_json_imports = String::new();
@@ -664,15 +673,21 @@ fn get_local_module_specifier(
 
     let mut from_paths = String::new();
     if let Some(paths) = paths.filter(|_| paths_only || from_package_json_imports.is_empty()) {
-        from_paths = try_get_module_name_from_paths(
-            &relative_to_base_url,
-            module_file_name,
-            paths,
-            &allowed_endings,
-            &base_directory,
-            host,
-            compiler_options,
-        );
+        from_paths = memoized_from_paths.unwrap_or_else(|| {
+            let name = try_get_module_name_from_paths(
+                &relative_to_base_url,
+                module_file_name,
+                paths,
+                &allowed_endings,
+                &base_directory,
+                host,
+                compiler_options,
+            );
+            if let Some(cache) = name_cache {
+                cache.store_from_paths(allowed_endings, module_file_name, name.clone());
+            }
+            name
+        });
     }
 
     if paths_only {
@@ -1116,13 +1131,13 @@ fn try_directory_with_package_json(
                     &conditions,
                 )
             };
-            from_exports = match host.exports_module_name_cache(options) {
+            from_exports = match host.module_name_cache(options) {
                 Some(cache) => {
                     // the exports map is the one of `package_root_path`'s package.json
                     let mut key =
                         format!("{}\0{}\0{}", path_obj.file_name, package_root_path, package_name);
                     key.extend(conditions.iter().flat_map(|condition| ["\0", condition.as_str()]));
-                    cache.get_or_compute(key, compute)
+                    cache.get_or_compute_from_exports(key, compute)
                 }
                 None => compute(),
             };

@@ -95,7 +95,8 @@ is type-checked, CI runs on pull requests, and the workspace is at 0.11.0. The i
 2. **Emit memory over check-only: 0.53 GiB left** (notes/mem-emit-regions.md, "What remains"): raw source maps kept in
    `EmitResult` as Go does (0.15), the print backlog of up to 2,048 files (0.15; a bound of 256 saved 0.14 GiB but
    cost 8% emit time on vscode), declaration-diagnostics leftovers (0.1).
-3. **Emit CPU on the checker thread** (notes/perf-emit.md): `get_local_module_specifier`,
+3. **Emit CPU on the checker thread** (notes/perf-emit.md): `get_local_module_specifier` (its `paths` matching is
+   memoized since 2026-12-28; the relative path is what remains),
    `get_nearest_ancestor_directory_with_package_json` (a memo, ~0.1 s), `get_accessible_symbol_chain_from_symbol_table`,
    each about 3% of emit. Only visible in wall time once writes are not the bound (Linux).
 4. **Hub edits**: closed. See "Measured and rejected" and notes/perf-hub-edit-shortcut.md; the exact part
