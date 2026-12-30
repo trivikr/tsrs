@@ -277,6 +277,14 @@ fn lone_surrogate_names() {
     run(&dataset!("refs_smoke_surrogates"));
 }
 
+// Workspace symbols: 256 of more than 360 matches, cut among declarations that differ only in position; names that differ only
+// in case or file; and JSDoc properties that the parser clones, so several have one name and position. The first file is
+// a.js; recorded with A_NAME=a.js.
+#[test]
+fn workspace_symbol_top_matches() {
+    run(&Dataset { a_name: "a.js", ..dataset!("refs_smoke_symbols") });
+}
+
 fn run(d: &Dataset) {
     let (ls, converters, ctx) = setup(d);
     let reqs = json::unmarshal(d.reqs).unwrap();

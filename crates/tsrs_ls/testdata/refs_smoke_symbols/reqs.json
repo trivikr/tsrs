@@ -1,0 +1,6 @@
+[
+ {"m":"workspace/symbol","f":"b.ts","at":"f00","params":{"query":""}},
+ {"m":"workspace/symbol","f":"b.ts","at":"f00","params":{"query":"iT"}},
+ {"m":"workspace/symbol","f":"b.ts","at":"f00","params":{"query":"dup"}},
+ {"m":"workspace/symbol","f":"b.ts","at":"f00","params":{"query":"nothing"}}
+]

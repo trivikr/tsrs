@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import path from "node:path";
 import { args, read, json, requireValue, main } from "../../../../tools/lib/cli.mjs";
-import { Server, fileURI, offsetToPosition } from "../../../../tools/lib/lsp.mjs";
+import { Server, fileURI, languageID, offsetToPosition } from "../../../../tools/lib/lsp.mjs";
 import { referenceBinary } from "../../../../tools/lib/compiler.mjs";
 main(async () => {
     const a = args("Record reference LSP responses. <project> <requests.json>");
@@ -18,10 +18,10 @@ main(async () => {
             capabilities: JSON.parse(process.env.CAPS ?? "{}"),
         });
         server.notify("initialized", {});
-        for (const f of ["a.ts", "b.ts"]) {
+        for (const f of [process.env.A_NAME ?? "a.ts", "b.ts"]) {
             texts[f] = read(path.join(root, f));
             server.notify("textDocument/didOpen", {
-                textDocument: { uri: base + f, languageId: "typescript", version: 1, text: texts[f] },
+                textDocument: { uri: base + f, languageId: languageID(f), version: 1, text: texts[f] },
             });
         }
         for (const r of requests) {
