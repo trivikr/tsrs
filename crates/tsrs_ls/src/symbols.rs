@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::rc::Rc;
 
+use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use rustc_hash::{FxHashMap, FxHashSet};
 use tsrs_ast::{self as ast, JSDeclarationKind, Kind, ModifierFlags, Node, NodeFlags, SourceFile};
 use tsrs_compiler::Program;
@@ -815,6 +816,7 @@ pub fn provide_workspace_symbols(
             }
         }));
     }
+    build_declaration_maps(ctx, source_files.values().copied());
     // Create DeclarationInfos for all declarations in the source files. Go collects and sorts all of them, then takes
     // the top 256 matches; this keeps the best 256 seen so far in a heap with the worst of them on top.
     let mut infos: BinaryHeap<DeclarationInfo> = BinaryHeap::with_capacity(MAX_WORKSPACE_SYMBOLS);
@@ -885,6 +887,28 @@ pub fn provide_workspace_symbols(
         symbol_informations: Some(symbols),
         ..Default::default()
     })
+}
+
+/// tsrs-only: computes the declaration maps the files do not have yet, on the parse workers. Go computes each one when
+/// its loop reaches the file. After the first search only changed files lack one.
+///
+/// The files are bound, so workers only read their trees. A worker enters a file's region before the map's cell, as
+/// every caller does, and needs no other lock while it holds them, so requests that race on a file wait for each other.
+fn build_declaration_maps(ctx: &Context, source_files: impl Iterator<Item = P<SourceFile>>) {
+    let missing: Vec<P<SourceFile>> =
+        source_files.filter(|source_file| !source_file.has_declaration_map()).collect();
+    if missing.len() <= 1 {
+        return;
+    }
+    tsrs_core::runslots::blocking(|| {
+        tsrs_compiler::worker_pool().install(|| {
+            missing.par_iter().for_each(|source_file| {
+                if ctx.err().is_none() {
+                    source_file.get_declaration_map();
+                }
+            });
+        });
+    });
 }
 
 // symbols.go:615

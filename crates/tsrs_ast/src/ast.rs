@@ -2660,6 +2660,11 @@ impl SourceFile {
         self.declaration_map.get_or_init(|| self.compute_declaration_map())
     }
 
+    /// tsrs-only: whether `get_declaration_map` has computed the map.
+    pub fn has_declaration_map(&self) -> bool {
+        self.declaration_map.get().is_some()
+    }
+
     // Go `GetOrComputeData(sourceFileSymbolIndexKey, ...)`: the API's file-owned symbols by id, computed once.
     pub fn get_or_compute_api_symbol_index(
         &self,
