@@ -1773,8 +1773,6 @@ impl LanguageService {
     ) -> Vec<SymbolAndEntries> {
         let mut node = node;
         // !!! cancellationToken
-        let source_files_set = search_cache.source_files_set(source_files);
-        let source_files_set: &Set<String> = &source_files_set;
 
         if options.use_ == ReferenceUse::References || options.use_ == ReferenceUse::Rename {
             node = get_adjusted_location(
@@ -1786,6 +1784,8 @@ impl LanguageService {
 
         let mut checker = program.get_type_checker(ctx);
         let checker: &mut Checker = &mut checker;
+        let source_files_set = kept_source_files_set(source_files, checker);
+        let source_files_set: &Set<String> = &source_files_set;
 
         if node.kind() == Kind::SourceFile {
             let resolved_ref =
@@ -2749,13 +2749,27 @@ impl RefSearch {
     }
 }
 
-/// Values every search of one request computes alike, built once instead of once per search (not in Go, which
-/// rebuilds both). Find Implementations runs a search for each implementation it finds, and each search built the
-/// source file set (#1470). It depends only on the files searched, so a hit returns what a rebuild would. The direct
-/// imports map is kept for longer, by the checker (`kept_direct_imports_map`).
+// The set built by getReferencedSymbolsForNode (findallreferences.go:1270). tsrs-only: Go builds it for every search;
+// the checker keeps the set of the whole program's files, as it does the direct imports map
+// (`kept_direct_imports_map`, which says when to drop the `Rc`).
+fn kept_source_files_set(source_files: &[P<SourceFile>], checker: &mut Checker) -> Rc<Set<String>> {
+    let whole_program = checker.is_program_file_list(source_files);
+    if whole_program && let Some(set) = &checker.source_files_set {
+        return Rc::clone(set);
+    }
+    let mut set: Set<String> = new_set_with_size_hint(source_files.len());
+    set.m.extend(source_files.iter().map(|file| file.file_name().to_string()));
+    let set = Rc::new(set);
+    if whole_program {
+        checker.source_files_set = Some(Rc::clone(&set));
+    }
+    set
+}
+
+/// What the searches of one request share, computed once instead of once per search (not in Go). Find Implementations
+/// runs a search for each implementation it finds (#1470).
 #[derive(Default)]
 pub struct SearchCache {
-    source_files_set: RefCell<Option<(*const [P<SourceFile>], Rc<Set<String>>)>>,
     /// The node touching each text match of a name in a container. Find Implementations on a member runs a global
     /// search per implementation, and each scanned every file's text for the member's name and looked up the node
     /// at every match again. Both depend only on the syntax tree, and tokens come from the file's token cache, so a
@@ -2764,20 +2778,6 @@ pub struct SearchCache {
 }
 
 impl SearchCache {
-    // The set built by getReferencedSymbolsForNode (findallreferences.go:1270).
-    fn source_files_set(&self, source_files: &[P<SourceFile>]) -> Rc<Set<String>> {
-        if let Some((files, set)) = &*self.source_files_set.borrow()
-            && std::ptr::eq(*files, source_files)
-        {
-            return Rc::clone(set);
-        }
-        let mut set: Set<String> = new_set_with_size_hint(source_files.len());
-        set.m.extend(source_files.iter().map(|file| file.file_name().to_string()));
-        let set = Rc::new(set);
-        *self.source_files_set.borrow_mut() = Some((source_files, Rc::clone(&set)));
-        set
-    }
-
     // The positions getReferencesInContainer finds (findallreferences.go:2195) and the node getReferencesAtLocation
     // looks up at each (findallreferences.go:2219).
     fn reference_locations(

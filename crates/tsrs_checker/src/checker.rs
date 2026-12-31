@@ -1717,6 +1717,9 @@ pub struct Checker {
     /// tsrs-only: the language service's direct imports map of all the program's files (`import_tracker.rs`), kept
     /// for later requests. It lives here because its keys are this checker's symbols: it is dropped with them.
     pub direct_imports: Option<Rc<DirectImportsMap>>,
+    /// tsrs-only: the names of all the program's files, which every search of the language service needs
+    /// (findallreferences.rs), kept like `direct_imports`.
+    pub source_files_set: Option<Rc<Set<String>>>,
 }
 
 // checker.go:911
@@ -1835,6 +1838,7 @@ pub fn new_checker(program: &'static dyn Program) -> Box<Checker> {
         members_resolving_gen: 0,
         union_ref_arg_indices: FxHashMap::default(),
         direct_imports: None,
+        source_files_set: None,
         indexed_access_memo_resets: 0,
         template_literal_types: PackedMap::default(),
         template_literal_results: PackedMap::default(),
@@ -2415,6 +2419,7 @@ impl Checker {
             members_resolving_gen: 0,
             union_ref_arg_indices: FxHashMap::default(),
             direct_imports: None,
+            source_files_set: None,
             indexed_access_memo_resets: 0,
             template_literal_types: base.template_literal_types.clone(),
             template_literal_results: PackedMap::default(),
