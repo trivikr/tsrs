@@ -62,7 +62,7 @@ and typing waited for them, and `$/cancelRequest` did nothing for a request that
 worker.
 
 `codeLens/resolve` runs one at a time, because an editor sends one per lens. vscode's `codeEditorWidget.ts` has 367;
-release build, 16 CPUs, medians of 2:
+release build, 16 CPUs, the higher of 2 runs:
 
 | lens resolves at once | hover sent behind them | slowest later hover | all resolved | instructions | peak RSS |
 | --- | --- | --- | --- | --- | --- |
