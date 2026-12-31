@@ -400,3 +400,36 @@ fn run(d: &Dataset) {
         failures.join("\n")
     );
 }
+
+// tsrs-only: a checker keeps the direct imports map for later requests (`kept_direct_imports_map`), but not the partial
+// map of a canceled one.
+#[test]
+fn checker_keeps_the_direct_imports_map_of_a_finished_search() {
+    let d = dataset!("refs_smoke");
+    let (ls, _, ctx) = setup(&d);
+    let params = lsproto::ReferenceParams {
+        text_document: lsproto::TextDocumentIdentifier {
+            uri: lsproto::DocumentUri("file:///a.ts".to_string()),
+        },
+        position: decode(&position_of(d.a, "greet", 0)),
+        context: lsproto::ReferenceContext { include_declaration: true },
+        ..Default::default()
+    };
+    // The pool hands out its first checker whenever nothing holds it.
+    let kept = || {
+        let checker = ls.get_program().get_type_checker(&ctx);
+        checker.direct_imports.as_ref().map(|map| (std::rc::Rc::as_ptr(map), map.len()))
+    };
+
+    let (canceled, cancel) = ctx.with_cancel();
+    cancel.call();
+    let _ = ls.provide_references(&canceled, &params, None);
+    assert!(kept().is_none(), "kept the map of a canceled search");
+
+    let first = to_line(&ls.provide_references(&ctx, &params, None).unwrap());
+    assert!(first.contains("file:///b.ts"), "{first}");
+    let map = kept();
+    assert!(map.is_some_and(|(_, modules)| modules == 1), "{map:?}");
+    assert_eq!(to_line(&ls.provide_references(&ctx, &params, None).unwrap()), first);
+    assert_eq!(kept(), map, "the second search did not use the first one's map");
+}
