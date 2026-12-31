@@ -1219,32 +1219,38 @@ impl Session {
         requested_project_trees: Option<Set<Path>>,
         f: impl FnOnce(&Arc<Snapshot>),
     ) {
-        let snapshot = self.get_snapshot(
+        f(self.ref_snapshot_loading_project_tree(ctx, requested_project_trees).get());
+    }
+
+    // tsrs-only: WithSnapshotLoadingProjectTree's snapshot, for work that runs after this call returns.
+    pub fn ref_snapshot_loading_project_tree(
+        &self,
+        ctx: &Context,
+        requested_project_trees: Option<Set<Path>>,
+    ) -> SnapshotRef {
+        SnapshotRef(self.get_snapshot(
             ctx,
             ResourceRequest {
                 project_tree: Some(ProjectTreeRequest::new(requested_project_trees)),
                 ..Default::default()
             },
             true, /*callerRef*/
-        );
-        let _deref = DerefOnDrop(&snapshot);
-        f(&snapshot);
+        ))
     }
 
     // session.go:1216
-    pub fn with_snapshot_for_document(
+    // Go's WithSnapshotForDocument calls a function with the snapshot. Its one caller, workspace/symbol, runs its
+    // work later here, so this returns the ref'd snapshot.
+    pub fn ref_snapshot_for_document(
         &self,
         ctx: &Context,
         uri: &lsproto::DocumentUri,
-        f: impl FnOnce(&Arc<Snapshot>),
-    ) {
-        let snapshot = self.get_snapshot(
+    ) -> SnapshotRef {
+        SnapshotRef(self.get_snapshot(
             ctx,
             ResourceRequest { documents: vec![uri.clone()], ..Default::default() },
             true, /*callerRef*/
-        );
-        let _deref = DerefOnDrop(&snapshot);
-        f(&snapshot);
+        ))
     }
 
     // session.go:1235
@@ -2607,6 +2613,21 @@ impl Drop for CancelOnDrop {
 struct DerefOnDrop<'a>(&'a Arc<Snapshot>);
 
 impl Drop for DerefOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.deref();
+    }
+}
+
+// A snapshot with a reference of its own (`Snapshot::ref_`), released on drop.
+pub struct SnapshotRef(Arc<Snapshot>);
+
+impl SnapshotRef {
+    pub fn get(&self) -> &Arc<Snapshot> {
+        &self.0
+    }
+}
+
+impl Drop for SnapshotRef {
     fn drop(&mut self) {
         self.0.deref();
     }

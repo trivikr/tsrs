@@ -84,6 +84,8 @@ pub fn new_server(opts: ServerOptions) -> Arc<Server> {
         outgoing_queue: new_dynamic_queue(),
         pending_client_requests: Mutex::new(FxHashMap::default()),
         pending_server_requests: Mutex::new(FxHashMap::default()),
+        code_lens_lane: workerpool::Lane::new(1),
+        outgoing_calls_lane: workerpool::Lane::new(1),
         cwd: opts.cwd,
         fs: opts.fs,
         default_library_path: opts.default_library_path,
@@ -244,6 +246,10 @@ pub struct Server {
     pub(crate) outgoing_queue: DynamicQueue<Message>,
     pending_client_requests: Mutex<FxHashMap<ID, PendingClientRequest>>,
     pending_server_requests: Mutex<FxHashMap<ID, ResponseChan>>,
+
+    // tsrs-only, see `lane`.
+    code_lens_lane: Arc<workerpool::Lane>,
+    outgoing_calls_lane: Arc<workerpool::Lane>,
 
     cwd: String,
     fs: Option<Arc<dyn FS>>,
@@ -416,6 +422,9 @@ static DEFAULT_CLIENT_CAPABILITIES: LazyLock<Arc<lsproto::ResolvedClientCapabili
     LazyLock::new(|| Arc::new(lsproto::ResolvedClientCapabilities::default()));
 
 type AsyncWorkImpl = Box<dyn FnOnce() -> Result<(), Error> + Send>;
+
+// tsrs-only: the part of a request that `register_async_request_handler` runs off the dispatch loop.
+type RequestWork<Resp> = Box<dyn FnOnce(&Arc<Server>, &Context) -> Result<Resp, Error> + Send>;
 
 impl Server {
     // The server's lifecycle context (Go `s.backgroundCtx`, set by Run).
@@ -1475,7 +1484,8 @@ impl Server {
                     let s = Arc::clone(self);
                     let lsp_exit = lsp_exit.clone();
                     let request_ctx = request_ctx.clone();
-                    workerpool::go(move || {
+                    let lane = self.lane(req.method);
+                    let work = move || {
                         let lease = project::enter_checker_data_lease(&request_ctx);
                         let result = do_async_work();
                         drop(lease);
@@ -1484,12 +1494,27 @@ impl Server {
                             s.handle_error(req.id.as_ref(), ls_error, &lsp_exit);
                         }
                         s.remove_request(req.id.as_ref(), cancel.as_ref());
-                    });
+                    };
+                    match lane {
+                        Some(lane) => lane.go(work),
+                        None => workerpool::go(work),
+                    }
                 }
                 Ok(None) => {
                     self.remove_request(req.id.as_ref(), cancel.as_ref());
                 }
             }
+        }
+    }
+
+    // tsrs-only: the lane that limits how many requests of this method run at once (none: every request gets a worker).
+    fn lane(&self, method: Method) -> Option<&Arc<workerpool::Lane>> {
+        if method == lsproto::CODE_LENS_RESOLVE_INFO.method {
+            Some(&self.code_lens_lane)
+        } else if method == lsproto::CALL_HIERARCHY_OUTGOING_CALLS_INFO.method {
+            Some(&self.outgoing_calls_lane)
+        } else {
+            None
         }
     }
 
@@ -2196,8 +2221,19 @@ impl Server {
         self: &Arc<Self>,
         _ctx: &Context,
         _params: lsproto::NoParams,
-        _req: &RequestMessage,
+        req: &RequestMessage,
     ) -> Result<lsproto::ShutdownResponse, Error> {
+        // tsrs-only: requests that are still running need the session, which closes below. Go has fewer of them: slow
+        // ones, such as codeLens/resolve, finish before the dispatch loop gets here.
+        #[expect(
+            clippy::iter_over_hash_type,
+            reason = "cancellations of distinct requests commute"
+        )]
+        for (id, pending) in self.pending_client_requests.lock().unwrap().iter() {
+            if Some(id) != req.id.as_ref() {
+                pending.cancel.call();
+            }
+        }
         if let Some(builtin_watcher) = self.builtin_watcher.get() {
             builtin_watcher.close();
         }
@@ -2465,15 +2501,25 @@ impl Server {
     fn handle_rename(
         self: &Arc<Self>,
         ctx: &Context,
-        params: &lsproto::RenameParams,
+        params: lsproto::RenameParams,
         req: &RequestMessage,
-    ) -> Result<lsproto::RenameResponse, Error> {
+    ) -> Result<RequestWork<lsproto::RenameResponse>, Error> {
         check_uri(&params.text_document.uri)?;
         let (default_ls, orchestrator) = self.get_language_service_and_cross_project_orchestrator(
             ctx,
             &params.text_document.uri,
             req,
         )?;
+        Ok(Box::new(move |s, ctx| s.rename(ctx, &params, &default_ls, &*orchestrator)))
+    }
+
+    fn rename(
+        self: &Arc<Self>,
+        ctx: &Context,
+        params: &lsproto::RenameParams,
+        default_ls: &LanguageService,
+        orchestrator: &dyn tsrs_ls::CrossProjectOrchestrator,
+    ) -> Result<lsproto::RenameResponse, Error> {
         let info = default_ls.get_rename_info(
             ctx,
             &params.new_name,
@@ -2511,29 +2557,50 @@ impl Server {
                     new_uri: tsrs_ls::lsconv::file_name_to_document_uri(&info.new_file_name),
                 }],
             };
-            return self.handle_will_rename_files_worker(
+            // These services see edits that arrived after the request, like the other projects of a search.
+            let services = self.will_rename_files_services(ctx, &rename_files_params);
+            return Self::handle_will_rename_files_worker(
                 ctx,
                 &rename_files_params,
-                req,
+                &services,
                 true, /*sendRenameFile*/
             );
         }
 
-        default_ls.provide_rename(ctx, params, Some(&*orchestrator))
+        default_ls.provide_rename(ctx, params, Some(orchestrator))
     }
 
     // server.go:1961
     fn handle_will_rename_files(
         self: &Arc<Self>,
         ctx: &Context,
-        params: &lsproto::RenameFilesParams,
-        msg: &RequestMessage,
-    ) -> Result<lsproto::WillRenameFilesResponse, Error> {
+        params: lsproto::RenameFilesParams,
+        _req: &RequestMessage,
+    ) -> Result<RequestWork<lsproto::WillRenameFilesResponse>, Error> {
         for file in &params.files {
             check_uri(&file.old_uri)?;
             check_uri(&file.new_uri)?;
         }
-        self.handle_will_rename_files_worker(ctx, params, msg, false /*sendRenameFile*/)
+        let services = self.will_rename_files_services(ctx, &params);
+        Ok(Box::new(move |_, ctx| {
+            Self::handle_will_rename_files_worker(
+                ctx, &params, &services, false, /*sendRenameFile*/
+            )
+        }))
+    }
+
+    // handleWillRenameFilesWorker's session access (server.go:1968), apart from the rest so that it can run on the
+    // dispatch loop: the language service of every project.
+    fn will_rename_files_services(
+        &self,
+        ctx: &Context,
+        params: &lsproto::RenameFilesParams,
+    ) -> Vec<Arc<LanguageService>> {
+        if params.files.is_empty() {
+            return Vec::new();
+        }
+        let uris: Vec<_> = params.files.iter().map(|file| file.old_uri.clone()).collect();
+        self.session().get_language_services_for_documents_loading_project_tree(ctx, &uris)
     }
 
     // server.go:1968
@@ -2545,25 +2612,14 @@ impl Server {
         reason = "Registered LSP handlers share a Result return type so dispatch propagates failures uniformly."
     )]
     fn handle_will_rename_files_worker(
-        self: &Arc<Self>,
         ctx: &Context,
         params: &lsproto::RenameFilesParams,
-        _req: &RequestMessage,
+        services: &[Arc<LanguageService>],
         send_rename_file: bool,
     ) -> Result<lsproto::WillRenameFilesResponse, Error> {
         if params.files.is_empty() {
             return Ok(lsproto::WillRenameFilesResponse::default());
         }
-
-        let mut uris = Vec::with_capacity(params.files.len());
-        uris.extend(params.files.iter().map(|file| file.old_uri.clone()));
-
-        if uris.is_empty() {
-            return Ok(lsproto::WillRenameFilesResponse::default());
-        }
-
-        let services =
-            self.session().get_language_services_for_documents_loading_project_tree(ctx, &uris);
 
         // Go maps (random iteration order).
         let mut seen_edits: rustc_hash::FxHashMap<(lsproto::DocumentUri, lsproto::Range), String> =
@@ -2578,7 +2634,7 @@ impl Server {
         // against all of the moves at once. Go computed each rename separately, and the per-rename edits conflicted.
         let renames: Vec<(lsproto::DocumentUri, lsproto::DocumentUri)> =
             params.files.iter().map(|file| (file.old_uri.clone(), file.new_uri.clone())).collect();
-        for language_service in &services {
+        for language_service in services {
             let changes = language_service.get_edits_for_file_renames(ctx, &renames);
             for change in changes {
                 if let Some(rename_file) = &change.rename_file {
@@ -2795,22 +2851,16 @@ impl Server {
         self: &Arc<Self>,
         ctx: &Context,
         params: lsproto::CompletionItem,
-        req_msg: &RequestMessage,
-    ) -> Result<lsproto::CompletionResolveResponse, Error> {
+        _req: &RequestMessage,
+    ) -> Result<RequestWork<lsproto::CompletionResolveResponse>, Error> {
         let Some(data) = params.data.clone() else {
             return Err(Error::new("completion item data is nil"));
         };
         let uri = completion_item_file_name_to_document_uri(&data.file_name)?;
         let language_service = self.session().get_language_service(ctx, &uri)?;
-        // `defer s.recover(reqMsg)`: Go answers the recovered panic with an internal error and then sends the nil
-        // result; here the handler returns an error instead of a second (null) result.
-        match recover_scope(|| language_service.resolve_completion_item(ctx, params, Some(&data))) {
-            Ok(result) => result,
-            Err((payload, stack)) => {
-                self.recover(req_msg, &payload, &stack);
-                Err(Error::new(format!("panic handling request {}", req_msg.method)))
-            }
-        }
+        Ok(Box::new(move |_, ctx| {
+            language_service.resolve_completion_item(ctx, params, Some(&data))
+        }))
     }
 
     // server.go:2129
@@ -2867,59 +2917,49 @@ impl Server {
     }
 
     // server.go:2156
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "Registered LSP handlers share a Result return type so dispatch propagates failures uniformly."
+    )]
     fn handle_workspace_symbol(
         self: &Arc<Self>,
         ctx: &Context,
-        params: &lsproto::WorkspaceSymbolParams,
-        req_msg: &RequestMessage,
-    ) -> Result<lsproto::WorkspaceSymbolResponse, Error> {
-        let mut resp = lsproto::WorkspaceSymbolResponse::default();
-        let mut ls_err: Option<Error> = None;
-        let mut provide_symbols =
-            |snapshot: &Arc<project::Snapshot>, programs: Vec<&'static tsrs_compiler::Program>| {
-                let _ = self.with_recover(req_msg, || {
-                    match tsrs_ls::provide_workspace_symbols(
-                        ctx,
-                        &programs,
-                        &snapshot.converters(),
-                        snapshot.user_preferences(),
-                        &params.query,
-                    ) {
-                        Ok(r) => resp = r,
-                        Err(e) => ls_err = Some(e),
-                    }
-                    Ok(())
-                });
-            };
-        if let Some(text_document) = params.text_document.as_ref()
-            && self.session().config().workspace_symbols_scope
+        params: lsproto::WorkspaceSymbolParams,
+        _req: &RequestMessage,
+    ) -> Result<RequestWork<lsproto::WorkspaceSymbolResponse>, Error> {
+        let document = params.text_document.map(|document| document.uri).filter(|_| {
+            self.session().config().workspace_symbols_scope
                 == lsutil::WorkspaceSymbolsScope::CURRENT_PROJECT
-        {
-            let uri = text_document.uri.clone();
-            self.session().with_snapshot_for_document(ctx, &uri, |snapshot| {
-                // Go maps `ls.Project.GetProgram` (a nil program is dereferenced by ProvideWorkspaceSymbols).
-                let programs = snapshot
-                    .get_language_service_projects_containing_file(&uri)
+        });
+        let snapshot = match &document {
+            Some(uri) => self.session().ref_snapshot_for_document(ctx, uri),
+            None => self.session().ref_snapshot_loading_project_tree(ctx, None),
+        };
+        let query = params.query;
+        Ok(Box::new(move |_, ctx| {
+            let snapshot = snapshot.get();
+            // Go maps `ls.Project.GetProgram` (a nil program is dereferenced by ProvideWorkspaceSymbols).
+            let programs: Vec<&'static tsrs_compiler::Program> = match &document {
+                Some(uri) => snapshot
+                    .get_language_service_projects_containing_file(uri)
                     .iter()
                     .map(|p| p.get_program().unwrap())
-                    .collect();
-                provide_symbols(snapshot, programs);
-            });
-        } else {
-            self.session().with_snapshot_loading_project_tree(ctx, None, |snapshot| {
-                let programs = snapshot
+                    .collect(),
+                None => snapshot
                     .project_collection
                     .language_service_projects()
                     .iter()
                     .map(|p| p.get_program().unwrap())
-                    .collect();
-                provide_symbols(snapshot, programs);
-            });
-        }
-        match ls_err {
-            Some(e) => Err(e),
-            None => Ok(resp),
-        }
+                    .collect(),
+            };
+            tsrs_ls::provide_workspace_symbols(
+                ctx,
+                &programs,
+                &snapshot.converters(),
+                snapshot.user_preferences(),
+                &query,
+            )
+        }))
     }
 
     // server.go:2184
@@ -3031,7 +3071,7 @@ impl Server {
         ctx: &Context,
         code_lens: lsproto::CodeLens,
         req_msg: &RequestMessage,
-    ) -> Result<lsproto::CodeLensResolveResponse, Error> {
+    ) -> Result<RequestWork<lsproto::CodeLensResolveResponse>, Error> {
         // tsrs-only: Go unwraps the data, which a client's lens may not have, and panics.
         let Some(data) = &code_lens.data else {
             return Err(Error::wrap_code(
@@ -3055,19 +3095,14 @@ impl Server {
             // based on non-existent files and line maps from shortened files.
             return Err(ErrorCode::CONTENT_MODIFIED.into());
         };
-        // Go: `defer s.recover(reqMsg)`. After a recovered panic Go returns a nil *CodeLens; the Rust response type
-        // is not nullable, so the (already answered) request gets an empty code lens.
-        let mut resolved: Result<lsproto::CodeLens, Error> = Ok(lsproto::CodeLens::default());
-        let _ = self.with_recover(req_msg, || {
-            resolved = default_ls.resolve_code_lens(
+        Ok(Box::new(move |s, ctx| {
+            default_ls.resolve_code_lens(
                 ctx,
                 code_lens,
-                self.initialization_options().code_lens_show_locations_command_name.as_ref(),
+                s.initialization_options().code_lens_show_locations_command_name.as_ref(),
                 Some(&*orchestrator),
-            );
-            Ok(())
-        });
-        resolved
+            )
+        }))
     }
 
     // server.go:2240
@@ -3092,28 +3127,36 @@ impl Server {
     fn handle_call_hierarchy_incoming_calls(
         self: &Arc<Self>,
         ctx: &Context,
-        params: &lsproto::CallHierarchyIncomingCallsParams,
+        params: lsproto::CallHierarchyIncomingCallsParams,
         req_msg: &RequestMessage,
-    ) -> Result<lsproto::CallHierarchyIncomingCallsResponse, Error> {
+    ) -> Result<RequestWork<lsproto::CallHierarchyIncomingCallsResponse>, Error> {
         check_uri(&params.item.uri)?;
         let (default_ls, orchestrator) = self.get_language_service_and_cross_project_orchestrator(
             ctx,
             &params.item.uri,
             req_msg,
         )?;
-        default_ls.provide_call_hierarchy_incoming_calls(ctx, &params.item, Some(&*orchestrator))
+        Ok(Box::new(move |_, ctx| {
+            default_ls.provide_call_hierarchy_incoming_calls(
+                ctx,
+                &params.item,
+                Some(&*orchestrator),
+            )
+        }))
     }
 
     // server.go:2260
     fn handle_call_hierarchy_outgoing_calls(
         self: &Arc<Self>,
         ctx: &Context,
-        params: &lsproto::CallHierarchyOutgoingCallsParams,
+        params: lsproto::CallHierarchyOutgoingCallsParams,
         _req: &RequestMessage,
-    ) -> Result<lsproto::CallHierarchyOutgoingCallsResponse, Error> {
+    ) -> Result<RequestWork<lsproto::CallHierarchyOutgoingCallsResponse>, Error> {
         check_uri(&params.item.uri)?;
         let language_service = self.session().get_language_service(ctx, &params.item.uri)?;
-        language_service.provide_call_hierarchy_outgoing_calls(ctx, &params.item)
+        Ok(Box::new(move |_, ctx| {
+            language_service.provide_call_hierarchy_outgoing_calls(ctx, &params.item)
+        }))
     }
 
     // server.go:2272
@@ -3781,9 +3824,9 @@ fn handlers() -> &'static HandlerMap {
             lsproto::CUSTOM_SET_LOG_VERBOSITY_INFO,
             Server::handle_set_log_verbosity,
         );
-        handlers.register_request_handler(
+        handlers.register_async_request_handler(
             lsproto::WORKSPACE_WILL_RENAME_FILES_INFO,
-            |s, ctx, params, req| s.handle_will_rename_files(ctx, &params, req),
+            Server::handle_will_rename_files,
         );
 
         handlers.register_language_service_document_request_handler(
@@ -3893,10 +3936,10 @@ fn handlers() -> &'static HandlerMap {
                 ls.provide_vs_references(ctx, &params, Some(&*orchestrator))
             },
         );
-        handlers
-            .register_request_handler(lsproto::TEXT_DOCUMENT_RENAME_INFO, |s, ctx, params, req| {
-                s.handle_rename(ctx, &params, req)
-            });
+        handlers.register_async_request_handler(
+            lsproto::TEXT_DOCUMENT_RENAME_INFO,
+            Server::handle_rename,
+        );
         handlers.register_multi_project_reference_request_handler(
             lsproto::TEXT_DOCUMENT_IMPLEMENTATION_INFO,
             |ls, ctx, params, orchestrator| {
@@ -3904,23 +3947,24 @@ fn handlers() -> &'static HandlerMap {
             },
         );
 
-        handlers.register_request_handler(
+        handlers.register_async_request_handler(
             lsproto::CALL_HIERARCHY_INCOMING_CALLS_INFO,
-            |s, ctx, params, req| s.handle_call_hierarchy_incoming_calls(ctx, &params, req),
+            Server::handle_call_hierarchy_incoming_calls,
         );
-        handlers.register_request_handler(
+        handlers.register_async_request_handler(
             lsproto::CALL_HIERARCHY_OUTGOING_CALLS_INFO,
-            |s, ctx, params, req| s.handle_call_hierarchy_outgoing_calls(ctx, &params, req),
+            Server::handle_call_hierarchy_outgoing_calls,
         );
 
-        handlers.register_request_handler(lsproto::WORKSPACE_SYMBOL_INFO, |s, ctx, params, req| {
-            s.handle_workspace_symbol(ctx, &params, req)
-        });
-        handlers.register_request_handler(
+        handlers.register_async_request_handler(
+            lsproto::WORKSPACE_SYMBOL_INFO,
+            Server::handle_workspace_symbol,
+        );
+        handlers.register_async_request_handler(
             lsproto::COMPLETION_ITEM_RESOLVE_INFO,
             Server::handle_completion_item_resolve,
         );
-        handlers.register_request_handler(
+        handlers.register_async_request_handler(
             lsproto::CODE_LENS_RESOLVE_INFO,
             Server::handle_code_lens_resolve,
         );
@@ -4012,6 +4056,41 @@ impl HandlerMap {
                 }
                 s.send_result(req.id.as_ref(), &resp)?;
                 Ok(None)
+            }),
+        );
+    }
+
+    // tsrs-only: Go registers these requests with registerRequestHandler, which runs all of their work on the dispatch
+    // loop, so a slow one holds up every message behind it. Here `f` runs there and takes the language service or
+    // snapshot, so a later edit does not change what the request sees; the work it returns runs on a worker.
+    fn register_async_request_handler<Req: Json + Default + 'static, Resp: Json + 'static>(
+        &mut self,
+        info: lsproto::RequestInfo<Req, Resp>,
+        f: fn(&Arc<Server>, &Context, Req, &RequestMessage) -> Result<RequestWork<Resp>, Error>,
+    ) {
+        self.0.insert(
+            info.method,
+            Box::new(move |s, ctx, req| {
+                if s.session.get().is_none() {
+                    return Err(ErrorCode::SERVER_NOT_INITIALIZED.into());
+                }
+
+                let params = req.unmarshal_params::<Req>()?;
+                let work = f(s, ctx, params, req)?;
+                let (s, ctx, req) = (Arc::clone(s), ctx.clone(), Arc::clone(req));
+                Ok(Some(Box::new(move || {
+                    s.with_recover(&req, || {
+                        // The request may have been canceled while it waited in its lane.
+                        if let Some(err) = ctx.err() {
+                            return Err(err.into());
+                        }
+                        let resp = work(&s, &ctx)?;
+                        if let Some(err) = ctx.err() {
+                            return Err(err.into());
+                        }
+                        s.send_result(req.id.as_ref(), &resp)
+                    })
+                })))
             }),
         );
     }
