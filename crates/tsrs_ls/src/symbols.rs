@@ -935,7 +935,12 @@ fn go_is_upper(r: char) -> bool {
     r.is_uppercase()
 }
 
+// Go `unicode.ToLower`. The ASCII path is inline: names are nearly all ASCII.
+#[inline]
 fn go_to_lower(r: char) -> stringutil::Rune {
+    if r.is_ascii() {
+        return r.to_ascii_lowercase() as stringutil::Rune;
+    }
     stringutil::unicode_to_lower(r as stringutil::Rune)
 }
 
@@ -950,9 +955,10 @@ fn get_match_score(s: &str, pattern: &str) -> Option<usize> {
     let mut s = s.chars();
     for p in pattern.chars() {
         let exact = go_is_upper(p);
+        let lower = go_to_lower(p);
         loop {
             let c = s.next()?;
-            if exact && c == p || !exact && go_to_lower(c) == go_to_lower(p) {
+            if exact && c == p || !exact && go_to_lower(c) == lower {
                 break;
             }
             score += 1;
