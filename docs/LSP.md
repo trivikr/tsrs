@@ -160,6 +160,13 @@ structure with OS threads:
   thread count follows the requests in flight (notes/lsp-server.md has the numbers). As with Go's `GOMAXPROCS`, at
   most `available_parallelism` of them run at once (`tsrs_core::runslots`); a job gives its slot back while it waits
   for a checker, a client response, another thread forcing a lazy list, a context timeout or background tasks.
+- `codeLens/resolve`, `completionItem/resolve`, `textDocument/rename`, `workspace/symbol`,
+  `workspace/willRenameFiles` and the call hierarchy's incoming and outgoing calls run on workers too, where Go runs
+  them on its dispatch loop and handles no other message until they finish. The dispatch thread still takes their
+  language service or snapshot, so they do not see later edits
+  (`register_async_request_handler`; [measurements](../notes/lsp-server.md#requests-go-runs-on-its-dispatch-loop)).
+  `codeLens/resolve` and outgoing calls each run one at a time (`workerpool::Lane`), as they did there. `shutdown`
+  cancels the requests that are still running;
 - session-level background work (Go's `background.Queue`, scheduled diagnostics refreshes, snapshot updates on
   timers) runs on a separate fixed pool of 6 background threads with 512 MB stacks (`tsrs_project::background`);
   Go's `time.AfterFunc` -> one timer thread with a deadline heap that dispatches the callbacks onto those workers.
