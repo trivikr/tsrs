@@ -2,8 +2,10 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::rc::Rc;
 
+use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use rustc_hash::{FxHashMap, FxHashSet};
 use tsrs_ast::{self as ast, JSDeclarationKind, Kind, ModifierFlags, Node, NodeFlags, SourceFile};
 use tsrs_compiler::Program;
@@ -757,11 +759,35 @@ fn get_module_name(node: P<Node>) -> String {
 }
 
 // symbols.go:540
-struct DeclarationInfo {
-    name: String,
+struct DeclarationInfo<'a> {
+    name: &'a str,
     declaration: P<Node>,
     match_score: usize,
+    // tsrs-only: the declaration's index among those of its name in its file, see `compare_declaration_infos`.
+    index: usize,
 }
+
+impl Ord for DeclarationInfo<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        compare_declaration_infos(self, other)
+    }
+}
+
+impl PartialOrd for DeclarationInfo<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for DeclarationInfo<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for DeclarationInfo<'_> {}
+
+const MAX_WORKSPACE_SYMBOLS: usize = 256;
 
 // symbols.go:546
 #[expect(
@@ -790,37 +816,35 @@ pub fn provide_workspace_symbols(
             }
         }));
     }
-    // Create DeclarationInfos for all declarations in the source files.
-    let mut infos: Vec<DeclarationInfo> = Vec::new();
+    build_declaration_maps(ctx, source_files.values().copied());
+    // Create DeclarationInfos for all declarations in the source files. Go collects and sorts all of them, then takes
+    // the top 256 matches; this keeps the best 256 seen so far in a heap with the worst of them on top.
+    let mut infos: BinaryHeap<DeclarationInfo> = BinaryHeap::with_capacity(MAX_WORKSPACE_SYMBOLS);
     #[expect(
         clippy::iter_over_hash_type,
-        reason = "infos are sorted by a total key (score, name, path, pos) before truncation; Go ranges maps too"
+        reason = "compare_declaration_infos is a total order, so the best 256 do not depend on the iteration order"
     )]
     for source_file in source_files.values() {
         if ctx.err().is_some() {
             return Ok(lsproto::SymbolInformationsOrWorkspaceSymbolsOrNull::default());
         }
-        let declaration_map = source_file.get_declaration_map();
-        infos.extend(
-            declaration_map
-                .iter()
-                .filter_map(|(name, declarations)| {
-                    get_match_score(name, query).map(|score| (name, declarations, score))
-                })
-                .flat_map(|(name, declarations, score)| {
-                    declarations.iter().map(move |&declaration| DeclarationInfo {
-                        name: name.clone(),
-                        declaration,
-                        match_score: score,
-                    })
-                }),
-        );
+        for (name, declarations) in source_file.get_declaration_map() {
+            let Some(match_score) = get_match_score(name, query) else { continue };
+            for (index, &declaration) in declarations.iter().enumerate() {
+                let info = DeclarationInfo { name, declaration, match_score, index };
+                if infos.len() < MAX_WORKSPACE_SYMBOLS {
+                    infos.push(info);
+                } else if let Some(mut worst) = infos.peek_mut()
+                    && info < *worst
+                {
+                    *worst = info;
+                }
+            }
+        }
     }
-    // Sort the DeclarationInfos and return the top 256 matches.
-    goslices::sort_func(&mut infos, compare_declaration_infos);
-    let count = infos.len().min(256);
-    let mut symbols: Vec<lsproto::SymbolInformation> = Vec::with_capacity(count);
-    symbols.extend(infos[0..count].iter().filter_map(|info| {
+    let infos = infos.into_sorted_vec();
+    let mut symbols: Vec<lsproto::SymbolInformation> = Vec::with_capacity(infos.len());
+    symbols.extend(infos.iter().filter_map(|info| {
         let node = info.declaration;
         let source_file = ast::get_source_file_of_node(node).unwrap();
         let container = get_container_node(info.declaration);
@@ -850,7 +874,7 @@ pub fn provide_workspace_symbols(
             return None;
         }
         let symbol = lsproto::SymbolInformation {
-            name: stringutil::js_string_for_json(&info.name).into_owned(),
+            name: stringutil::js_string_for_json(info.name).into_owned(),
             kind: get_symbol_kind_from_node(info.declaration),
             location,
             container_name,
@@ -863,6 +887,28 @@ pub fn provide_workspace_symbols(
         symbol_informations: Some(symbols),
         ..Default::default()
     })
+}
+
+/// tsrs-only: computes the declaration maps the files do not have yet, on the parse workers. Go computes each one when
+/// its loop reaches the file. After the first search only changed files lack one.
+///
+/// The files are bound, so workers only read their trees. A worker enters a file's region before the map's cell, as
+/// every caller does, and needs no other lock while it holds them, so requests that race on a file wait for each other.
+fn build_declaration_maps(ctx: &Context, source_files: impl Iterator<Item = P<SourceFile>>) {
+    let missing: Vec<P<SourceFile>> =
+        source_files.filter(|source_file| !source_file.has_declaration_map()).collect();
+    if missing.len() <= 1 {
+        return;
+    }
+    tsrs_core::runslots::blocking(|| {
+        tsrs_compiler::worker_pool().install(|| {
+            missing.par_iter().for_each(|source_file| {
+                if ctx.err().is_none() {
+                    source_file.get_declaration_map();
+                }
+            });
+        });
+    });
 }
 
 // symbols.go:615
@@ -889,7 +935,12 @@ fn go_is_upper(r: char) -> bool {
     r.is_uppercase()
 }
 
+// Go `unicode.ToLower`. The ASCII path is inline: names are nearly all ASCII.
+#[inline]
 fn go_to_lower(r: char) -> stringutil::Rune {
+    if r.is_ascii() {
+        return r.to_ascii_lowercase() as stringutil::Rune;
+    }
     stringutil::unicode_to_lower(r as stringutil::Rune)
 }
 
@@ -904,9 +955,10 @@ fn get_match_score(s: &str, pattern: &str) -> Option<usize> {
     let mut s = s.chars();
     for p in pattern.chars() {
         let exact = go_is_upper(p);
+        let lower = go_to_lower(p);
         loop {
             let c = s.next()?;
-            if exact && c == p || !exact && go_to_lower(c) == go_to_lower(p) {
+            if exact && c == p || !exact && go_to_lower(c) == lower {
                 break;
             }
             score += 1;
@@ -917,16 +969,19 @@ fn get_match_score(s: &str, pattern: &str) -> Option<usize> {
 
 // Sort DeclarationInfos by ascending match score, then ascending case insensitive name, then
 // ascending case sensitive name, and finally by source file name and position.
+// tsrs-only: then by index. The parser clones a JSDoc `@template` constraint into each `@overload` and `@typedef` of
+// its comment, so the properties of `@template {{ a: string }} T` can appear several times at one position. Go leaves
+// the order of those to its unstable sort; the index keeps it independent of the other matches.
 // symbols.go:649
 fn compare_declaration_infos(d1: &DeclarationInfo, d2: &DeclarationInfo) -> Ordering {
     if d1.match_score != d2.match_score {
         return d1.match_score.cmp(&d2.match_score);
     }
-    let c = stringutil::compare_strings_case_insensitive(&d1.name, &d2.name);
+    let c = stringutil::compare_strings_case_insensitive(d1.name, d2.name);
     if !c.is_eq() {
         return c;
     }
-    let c = d1.name.cmp(&d2.name);
+    let c = d1.name.cmp(d2.name);
     if !c.is_eq() {
         return c;
     }
@@ -935,7 +990,7 @@ fn compare_declaration_infos(d1: &DeclarationInfo, d2: &DeclarationInfo) -> Orde
     if s1 != s2 {
         return s1.path().as_str().cmp(s2.path().as_str());
     }
-    d1.declaration.pos().cmp(&d2.declaration.pos())
+    d1.declaration.pos().cmp(&d2.declaration.pos()).then(d1.index.cmp(&d2.index))
 }
 
 // getSymbolKindFromNode converts an AST node to an LSP SymbolKind.
