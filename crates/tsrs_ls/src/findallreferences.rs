@@ -24,8 +24,8 @@ use crate::crossproject::{
 use crate::hover::get_quick_info_and_declaration_at_location;
 use crate::import_tracker::{
     ExportInfo, ExportKind, ImpExpKind, ImportTracker, ImportsResult, ModuleReference,
-    ModuleReferenceKind, create_import_tracker, find_module_references, get_direct_imports_map,
-    get_export_info, get_import_or_export_symbol,
+    ModuleReferenceKind, create_import_tracker, find_module_references, get_export_info,
+    get_import_or_export_symbol,
 };
 use crate::languageservice::LanguageService;
 use crate::lsconv;
@@ -941,8 +941,7 @@ impl LanguageService {
             return None;
         }
 
-        // One cache for every search of this request: the implementation searches below share its file set and
-        // direct imports map.
+        // One cache for every search of this request: the implementation searches below share it.
         let search_cache = SearchCache::default();
         let entries = self.get_symbol_and_entries(
             ctx,
@@ -1774,8 +1773,6 @@ impl LanguageService {
     ) -> Vec<SymbolAndEntries> {
         let mut node = node;
         // !!! cancellationToken
-        let source_files_set = search_cache.source_files_set(source_files);
-        let source_files_set: &Set<String> = &source_files_set;
 
         if options.use_ == ReferenceUse::References || options.use_ == ReferenceUse::Rename {
             node = get_adjusted_location(
@@ -1787,6 +1784,8 @@ impl LanguageService {
 
         let mut checker = program.get_type_checker(ctx);
         let checker: &mut Checker = &mut checker;
+        let source_files_set = kept_source_files_set(source_files, checker);
+        let source_files_set: &Set<String> = &source_files_set;
 
         if node.kind() == Kind::SourceFile {
             let resolved_ref =
@@ -2750,18 +2749,27 @@ impl RefSearch {
     }
 }
 
-type DirectImportsMap = FxHashMap<P<Symbol>, Vec<P<Node>>>;
+// The set built by getReferencedSymbolsForNode (findallreferences.go:1270). tsrs-only: Go builds it for every search;
+// the checker keeps the set of the whole program's files, as it does the direct imports map
+// (`kept_direct_imports_map`, which says when to drop the `Rc`).
+fn kept_source_files_set(source_files: &[P<SourceFile>], checker: &mut Checker) -> Rc<Set<String>> {
+    let whole_program = checker.is_program_file_list(source_files);
+    if whole_program && let Some(set) = &checker.source_files_set {
+        return Rc::clone(set);
+    }
+    let mut set: Set<String> = new_set_with_size_hint(source_files.len());
+    set.m.extend(source_files.iter().map(|file| file.file_name().to_string()));
+    let set = Rc::new(set);
+    if whole_program {
+        checker.source_files_set = Some(Rc::clone(&set));
+    }
+    set
+}
 
-/// Values every search of one request computes alike, built once instead of once per search (not in Go, which
-/// rebuilds both). Find Implementations runs a search for each implementation it finds, and each search built the
-/// source file set and, on reaching an export, walked every import of the program for the direct imports map
-/// (#1470). Both depend only on the files searched and, for the map, the checker whose symbols key it, so a hit
-/// returns what a rebuild would.
+/// What the searches of one request share, computed once instead of once per search (not in Go). Find Implementations
+/// runs a search for each implementation it finds (#1470).
 #[derive(Default)]
 pub struct SearchCache {
-    source_files_set: RefCell<Option<(*const [P<SourceFile>], Rc<Set<String>>)>>,
-    /// Keyed by the checker's id too: symbol keys differ between checkers.
-    direct_imports: RefCell<Option<(*const [P<SourceFile>], u32, Rc<DirectImportsMap>)>>,
     /// The node touching each text match of a name in a container. Find Implementations on a member runs a global
     /// search per implementation, and each scanned every file's text for the member's name and looked up the node
     /// at every match again. Both depend only on the syntax tree, and tokens come from the file's token cache, so a
@@ -2770,42 +2778,6 @@ pub struct SearchCache {
 }
 
 impl SearchCache {
-    // The set built by getReferencedSymbolsForNode (findallreferences.go:1270).
-    fn source_files_set(&self, source_files: &[P<SourceFile>]) -> Rc<Set<String>> {
-        if let Some((files, set)) = &*self.source_files_set.borrow()
-            && std::ptr::eq(*files, source_files)
-        {
-            return Rc::clone(set);
-        }
-        let mut set: Set<String> = new_set_with_size_hint(source_files.len());
-        set.m.extend(source_files.iter().map(|file| file.file_name().to_string()));
-        let set = Rc::new(set);
-        *self.source_files_set.borrow_mut() = Some((source_files, Rc::clone(&set)));
-        set
-    }
-
-    // The map built by createImportTracker (importTracker.go:75).
-    pub fn direct_imports(
-        &self,
-        ctx: &Context,
-        program: &'static Program,
-        source_files: &[P<SourceFile>],
-        checker: &mut Checker,
-    ) -> Rc<DirectImportsMap> {
-        if let Some((files, checker_id, map)) = &*self.direct_imports.borrow()
-            && std::ptr::eq(*files, source_files)
-            && *checker_id == checker.id
-        {
-            return Rc::clone(map);
-        }
-        let map = Rc::new(get_direct_imports_map(ctx, program, source_files, checker));
-        // A canceled walk returns a partial map; the search that asked may use it, but no later one.
-        if ctx.err().is_none() {
-            *self.direct_imports.borrow_mut() = Some((source_files, checker.id, Rc::clone(&map)));
-        }
-        map
-    }
-
     // The positions getReferencesInContainer finds (findallreferences.go:2195) and the node getReferencesAtLocation
     // looks up at each (findallreferences.go:2219).
     fn reference_locations(
@@ -2910,7 +2882,6 @@ impl RefState<'_> {
                 self.source_files,
                 self.source_files_set,
                 self.checker,
-                self.search_cache,
             ));
         }
         let is_for_rename = self.options.use_ == ReferenceUse::Rename;

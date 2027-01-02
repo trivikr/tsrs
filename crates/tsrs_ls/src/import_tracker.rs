@@ -1,16 +1,15 @@
 use std::rc::Rc;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 use tsrs_ast::{
     self as ast, FileReference, Kind, ModifierFlags, Node, SourceFile, Symbol, SymbolFlags,
 };
-use tsrs_checker::Checker;
+use tsrs_checker::{Checker, DirectImportsMap};
 use tsrs_compiler::Program;
 use tsrs_core::P;
 use tsrs_core::collections::Set;
 use tsrs_core::context::Context;
 
-use crate::findallreferences::SearchCache;
 use crate::utilities::{
     get_property_symbol_of_object_binding_pattern_without_property_name,
     is_source_file_with_global_exports,
@@ -66,7 +65,7 @@ pub struct ImportsResult {
 pub struct ImportTracker<'a> {
     source_files: &'a [P<SourceFile>],
     source_files_set: &'a Set<String>,
-    all_direct_imports: Rc<FxHashMap<P<Symbol>, Vec<P<Node>>>>,
+    all_direct_imports: Rc<DirectImportsMap>,
 }
 
 // importTracker.go:57
@@ -94,10 +93,8 @@ pub fn create_import_tracker<'a>(
     source_files: &'a [P<SourceFile>],
     source_files_set: &'a Set<String>,
     checker: &mut Checker,
-    search_cache: &SearchCache,
 ) -> ImportTracker<'a> {
-    // The map comes from the request's cache: Go builds it for every tracker (#1470).
-    let all_direct_imports = search_cache.direct_imports(ctx, program, source_files, checker);
+    let all_direct_imports = kept_direct_imports_map(ctx, program, source_files, checker);
     ImportTracker { source_files, source_files_set, all_direct_imports }
 }
 
@@ -128,6 +125,30 @@ impl ImportTracker<'_> {
     }
 }
 
+// tsrs-only: Go builds the map for every tracker, so once per request and once per implementation found (#1470). The
+// checker keeps the map of the whole program instead, for every request that gets this checker: an edit makes a new
+// program with new checkers. A map of other files is built for its tracker alone.
+//
+// Drop the returned `Rc` before releasing the checker: the next holder may be another thread, and the count isn't
+// atomic. An `ImportTracker` belongs to a search that borrows the checker, so it does.
+fn kept_direct_imports_map(
+    ctx: &Context,
+    program: &'static Program,
+    source_files: &[P<SourceFile>],
+    checker: &mut Checker,
+) -> Rc<DirectImportsMap> {
+    let whole_program = checker.is_program_file_list(source_files);
+    if whole_program && let Some(map) = &checker.direct_imports {
+        return Rc::clone(map);
+    }
+    let map = Rc::new(get_direct_imports_map(ctx, program, source_files, checker));
+    // A canceled walk returns a partial map; the search that asked may use it, but no later one.
+    if whole_program && ctx.err().is_none() {
+        checker.direct_imports = Some(Rc::clone(&map));
+    }
+    map
+}
+
 // Returns a map from a module symbol to all import statements that directly reference the module
 // importTracker.go:84
 pub fn get_direct_imports_map(
@@ -135,8 +156,8 @@ pub fn get_direct_imports_map(
     program: &'static Program,
     source_files: &[P<SourceFile>],
     checker: &mut Checker,
-) -> FxHashMap<P<Symbol>, Vec<P<Node>>> {
-    let mut result: FxHashMap<P<Symbol>, Vec<P<Node>>> = FxHashMap::default();
+) -> DirectImportsMap {
+    let mut result = DirectImportsMap::default();
     for &source_file in source_files {
         if ctx.err().is_some() {
             return result;
@@ -245,7 +266,7 @@ pub fn get_statements_of_source_file_like(node: P<Node>) -> &'static [P<Node>] {
 struct ImportersForExport<'a> {
     source_files: &'a [P<SourceFile>],
     source_files_set: &'a Set<String>,
-    all_direct_imports: &'a FxHashMap<P<Symbol>, Vec<P<Node>>>,
+    all_direct_imports: &'a DirectImportsMap,
     export_info: &'a ExportInfo,
     direct_imports: Vec<P<Node>>,
     indirect_user_declarations: Vec<P<Node>>,
@@ -471,7 +492,7 @@ impl ImportersForExport<'_> {
 pub fn get_importers_for_export(
     source_files: &[P<SourceFile>],
     source_files_set: &Set<String>,
-    all_direct_imports: &FxHashMap<P<Symbol>, Vec<P<Node>>>,
+    all_direct_imports: &DirectImportsMap,
     export_info: ExportInfo,
     checker: &mut Checker,
 ) -> (Vec<P<Node>>, Vec<P<SourceFile>>) {

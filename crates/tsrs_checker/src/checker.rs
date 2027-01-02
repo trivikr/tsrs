@@ -1,6 +1,7 @@
 //! Non-function declarations of `checker.go`, the `Checker` struct, `NewChecker`, and the methods that replace Go's
 //! function-valued `Checker` fields.
 
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{LazyLock, OnceLock};
 
@@ -1116,6 +1117,10 @@ static NEXT_CHECKER_ID: AtomicU32 = AtomicU32::new(0);
 /// Go `symbolTableID` (symbolaccessibility.go); the `stKind*` constants live with the printer port.
 pub type SymbolTableID = u64;
 
+/// Go `map[*ast.Symbol][]*ast.Node`, as built by `getDirectImportsMap` (importTracker.go:84): the import statements of
+/// each module.
+pub type DirectImportsMap = FxHashMap<P<Symbol>, Vec<P<Node>>>;
+
 pub struct Checker {
     pub id: u32,
     pub(crate) program: &'static dyn Program,
@@ -1709,6 +1714,12 @@ pub struct Checker {
     pub is_fork: bool,
     /// Per-union index over a generic `TypeReference` argument for distributive conditionals (`checker_11.rs`).
     pub(crate) union_ref_arg_indices: FxHashMap<(P<Type>, P<Type>, usize), UnionRefArgIndex>,
+    /// tsrs-only: the language service's direct imports map of all the program's files (`import_tracker.rs`), kept
+    /// for later requests. It lives here because its keys are this checker's symbols: it is dropped with them.
+    pub direct_imports: Option<Rc<DirectImportsMap>>,
+    /// tsrs-only: the names of all the program's files, which every search of the language service needs
+    /// (findallreferences.rs), kept like `direct_imports`.
+    pub source_files_set: Option<Rc<Set<String>>>,
 }
 
 // checker.go:911
@@ -1826,6 +1837,8 @@ pub fn new_checker(program: &'static dyn Program) -> Box<Checker> {
         verified_top_level_alias_types: Set::default(),
         members_resolving_gen: 0,
         union_ref_arg_indices: FxHashMap::default(),
+        direct_imports: None,
+        source_files_set: None,
         indexed_access_memo_resets: 0,
         template_literal_types: PackedMap::default(),
         template_literal_results: PackedMap::default(),
@@ -2312,6 +2325,12 @@ pub fn new_checker(program: &'static dyn Program) -> Box<Checker> {
 // Methods for Go's function-valued Checker fields.
 
 impl Checker {
+    /// tsrs-only: whether `files` is the program's own file list, not a copy or a part of it. The program outlives
+    /// its checkers, so no other list can have this address.
+    pub fn is_program_file_list(&self, files: &[P<SourceFile>]) -> bool {
+        std::ptr::eq(self.files, files)
+    }
+
     /// Shared graph (`tsrs_core::sharedgraph`): a checker whose history is the frozen seed `base`'s, then
     /// its own. Interning and identity maps are cloned (their keys and values point into the frozen graph), pure memos
     /// start empty, link stores read through to the base's and copy a record on first access, stacks start empty.
@@ -2399,6 +2418,8 @@ impl Checker {
             verified_top_level_alias_types: base.verified_top_level_alias_types.clone(),
             members_resolving_gen: 0,
             union_ref_arg_indices: FxHashMap::default(),
+            direct_imports: None,
+            source_files_set: None,
             indexed_access_memo_resets: 0,
             template_literal_types: base.template_literal_types.clone(),
             template_literal_results: PackedMap::default(),
