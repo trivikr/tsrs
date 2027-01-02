@@ -110,6 +110,8 @@ pub struct LSPClient {
     on_server_request: Option<ServerRequestHandler>,
     pub on_server_notification: Mutex<Option<ServerNotificationHandler>>,
     pending_requests: Mutex<FxHashMap<ID, std::sync::mpsc::SyncSender<ResponseMessage>>>,
+    // Not in Go: responses to no pending request, such as a second response to one.
+    pub unexpected_responses: AtomicU32,
 }
 
 pub struct CloseClient {
@@ -157,6 +159,7 @@ pub fn new_lsp_client(
         on_server_request,
         on_server_notification: Mutex::new(None),
         pending_requests: Mutex::new(FxHashMap::default()),
+        unexpected_responses: AtomicU32::new(0),
     });
 
     let mut threads = Vec::new();
@@ -179,6 +182,24 @@ pub fn new_lsp_client(
     }
 
     (client, CloseClient { cancel, client_to_server: transport.client_to_server, threads })
+}
+
+// The response of `LSPClient::start_request`.
+pub struct PendingResponse {
+    pub id: lsproto::IntegerOrString,
+    response: std::sync::mpsc::Receiver<ResponseMessage>,
+}
+
+impl PendingResponse {
+    pub fn wait(&self) -> ResponseMessage {
+        self.response
+            .recv_timeout(Duration::from_secs(120))
+            .expect("Request cancelled: no response")
+    }
+
+    pub fn answered(&self) -> bool {
+        self.response.try_recv().is_ok()
+    }
 }
 
 impl LSPClient {
@@ -232,6 +253,8 @@ impl LSPClient {
         let resp_chan = self.pending_requests.lock().unwrap().remove(id);
         if let Some(resp_chan) = resp_chan {
             let _ = resp_chan.send(resp.clone());
+        } else {
+            self.unexpected_responses.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -276,21 +299,40 @@ impl LSPClient {
         info: lsproto::RequestInfo<Params, Resp>,
         params: Params,
     ) -> (ResponseMessage, Option<Resp>) {
-        let id = self.next_id();
-        let id = i32::try_from(id).expect("LSP test request ID exceeds protocol i32");
-        let req_id =
-            lsproto::new_id(&lsproto::IntegerOrString { integer: Some(id), ..Default::default() });
-        let req = info.new_request_message(Some(req_id.clone()), params);
-
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        self.pending_requests.lock().unwrap().insert(req_id, tx);
-        self.write_msg(&req.message());
-
-        let resp =
-            rx.recv_timeout(Duration::from_secs(120)).expect("Request cancelled: no response");
+        let resp = self.start_request(&info, params).wait();
         // The result arrives as a raw value; decode it into Resp.
         let result = info.unmarshal_result(resp.result.as_ref()).ok();
         (resp, result)
+    }
+
+    // Not in Go: `send_request` without the wait.
+    pub fn start_request<Params: Json, Resp: Json>(
+        &self,
+        info: &lsproto::RequestInfo<Params, Resp>,
+        params: Params,
+    ) -> PendingResponse {
+        self.start(|id| info.new_request_message(Some(id), params))
+    }
+
+    // Not in Go: `shutdown` takes no params, which `send_request` cannot leave out.
+    pub fn send_shutdown(&self) -> ResponseMessage {
+        self.start(|id| RequestMessage {
+            id: Some(id),
+            method: lsproto::SHUTDOWN_INFO.method,
+            params: None,
+            params_lexemes: FxHashMap::default(),
+        })
+        .wait()
+    }
+
+    fn start(&self, new_message: impl FnOnce(ID) -> RequestMessage) -> PendingResponse {
+        let id = i32::try_from(self.next_id()).expect("LSP test request ID exceeds protocol i32");
+        let id = lsproto::IntegerOrString { integer: Some(id), ..Default::default() };
+        let req_id = lsproto::new_id(&id);
+        let (tx, response) = std::sync::mpsc::sync_channel(1);
+        self.pending_requests.lock().unwrap().insert(req_id.clone(), tx);
+        self.write_msg(&new_message(req_id).message());
+        PendingResponse { id, response }
     }
 
     // `send_request` with params given as JSON text, sent as a raw json.Value is: numbers keep their literals

@@ -8,7 +8,7 @@
 // Go's goroutine stacks grow without a fixed limit); the reservation is virtual.
 
 use std::collections::VecDeque;
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 pub(crate) const WORKER_STACK_SIZE: usize = 512 << 20;
 
@@ -62,6 +62,50 @@ pub fn go(f: impl FnOnce() + Send + 'static) {
     } else {
         drop(state);
         pool.cond.notify_one();
+    }
+}
+
+// tsrs-only: request work that must not run as many at once as there are requests (Go runs it on the dispatch loop, one
+// request at a time). At most `limit` jobs run at once, in the order they were added. The rest wait in the lane, not on
+// a thread.
+pub struct Lane {
+    state: Mutex<LaneState>,
+    limit: usize,
+}
+
+struct LaneState {
+    jobs: VecDeque<Job>,
+    running: usize,
+}
+
+impl Lane {
+    pub fn new(limit: usize) -> Arc<Lane> {
+        Arc::new(Lane { state: Mutex::new(LaneState { jobs: VecDeque::new(), running: 0 }), limit })
+    }
+
+    pub fn go(self: &Arc<Self>, f: impl FnOnce() + Send + 'static) {
+        let mut state = self.state.lock().unwrap();
+        state.jobs.push_back(Box::new(f));
+        if state.running == self.limit {
+            return;
+        }
+        state.running += 1;
+        drop(state);
+        let lane = Arc::clone(self);
+        go(move || {
+            while let Some(job) = lane.next_job() {
+                job();
+            }
+        });
+    }
+
+    fn next_job(&self) -> Option<Job> {
+        let mut state = self.state.lock().unwrap();
+        let job = state.jobs.pop_front();
+        if job.is_none() {
+            state.running -= 1;
+        }
+        job
     }
 }
 

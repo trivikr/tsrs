@@ -52,6 +52,34 @@ before, 183 -> 188 after (16 run at once instead of 8); the edit/cancel stress s
 with no missing responses, including under `TSRS_ARENA_POISON=1`. A thread spawn that fails (no threads or address
 space left) leaves the job queued for a running worker, as the fixed pool did.
 
+## Requests Go runs on its dispatch loop
+
+Go registers `workspace/symbol`, `codeLens/resolve`, `completionItem/resolve`, `textDocument/rename`,
+`workspace/willRenameFiles`, `callHierarchy/incomingCalls` and `callHierarchy/outgoingCalls` with
+`registerRequestHandler`, which does all of their work on the dispatch loop (still so upstream at 89f33179f4). Hover
+and typing waited for them, and `$/cancelRequest` did nothing for a request that was still in the queue. Here
+`register_async_request_handler` takes the language service or snapshot on the dispatch loop and runs the rest on a
+worker.
+
+`codeLens/resolve` runs one at a time, because an editor sends one per lens. vscode's `codeEditorWidget.ts` has 367;
+release build, 16 CPUs, the higher of 2 runs:
+
+| lens resolves at once | hover sent behind them | slowest later hover | all resolved | instructions | peak RSS |
+| --- | --- | --- | --- | --- | --- |
+| on the dispatch loop | 3,742 ms | | 3,744 ms | 23.6 G | 1,598 MiB |
+| 1 | 1.1 ms | 2.7 ms | 3,748 ms | 23.6 G | 1,603 MiB |
+| 2 | 1.1 ms | 2.4 ms | 2,526 ms | 27.5 G | 1,709 MiB |
+| 3 | 0.9 ms | 407 ms | 2,109 ms | 28.8 G | 1,752 MiB |
+| no limit | 1,825 ms | 426 ms | 1,989 ms | 30.8 G | 2,407 MiB |
+
+A project has 3 query checkers, so 3 resolves leave none for hover. Each checker also resolves the same symbols and
+types again. A direct imports map that outlives its request (`SearchCache`, keyed by checker id) would be built once
+with one resolve at a time, and once per checker with more.
+
+Outgoing calls take a second checker while they hold one, so 3 at once can each hold one checker and wait forever for
+another (`outgoing_calls_do_not_wait_for_each_other` hangs without the limit). They run one at a time too, like on
+the dispatch loop.
+
 ## Deviations
 
 - Out of scope (docs/LSP.md): content mappers (`Spawn`, `contentMapperSpawner`, `contentMapperLogger`), pprof

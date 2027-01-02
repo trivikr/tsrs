@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use tsrs_lsp::workerpool::{go, max_idle_threads, threads};
+use tsrs_lsp::workerpool::{Lane, go, max_idle_threads, threads};
 
 // A job must not wait for a worker while every worker is blocked (Go starts a goroutine per request): requests that
 // wait for a busy checker would otherwise hold up requests that need none. The jobs here wait the way those do, in
@@ -39,4 +39,21 @@ fn test_job_runs_while_every_worker_is_blocked() {
         assert!(Instant::now() < deadline, "workers beyond the idle limit did not exit");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn test_lane_runs_jobs_in_order_without_overlap() {
+    let lane = Lane::new(1);
+    let running = Arc::new(Mutex::new(()));
+    let (tx, rx) = mpsc::channel();
+    for i in 0..100 {
+        let running = Arc::clone(&running);
+        let tx = tx.clone();
+        lane.go(move || {
+            let _running = running.try_lock().expect("two jobs of the lane run at once");
+            tx.send(i).unwrap();
+        });
+    }
+    drop(tx);
+    assert_eq!(rx.iter().collect::<Vec<_>>(), (0..100).collect::<Vec<_>>());
 }
